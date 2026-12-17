@@ -1,0 +1,17 @@
+fastapi>=0.115,<1
+uvicorn[standard]>=0.34,<1
+pydantic>=2.10,<3
+pydantic-settings>=2.7,<3
+python-dotenv>=1.0,<2
+httpx>=0.28,<1
+sentence-transformers>=3.4,<6
+# transformers imports regex and sentence-transformers uses scikit-learn; newer
+# compiled wheels are blocked by Windows Application Control on the development
+# machine, while the pinned versions below load fine.
+regex==2025.11.3
+scikit-learn==1.7.2
+numpy>=2,<3
+opencv-python-headless>=4.10,<5
+supabase>=2.10,<3
+psycopg[binary]>=3.2,<4
+pg8000>=1.31,<2
