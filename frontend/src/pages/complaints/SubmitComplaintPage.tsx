@@ -30,6 +30,10 @@ export function SubmitComplaintPage() {
   const { session } = useAuth()
   const navigate = useNavigate()
   const fileInput = useRef<HTMLInputElement>(null)
+  const cameraVideo = useRef<HTMLVideoElement>(null)
+  const cameraStream = useRef<MediaStream | null>(null)
+  const [cameraOpen, setCameraOpen] = useState(false)
+  const [cameraStarting, setCameraStarting] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
@@ -37,6 +41,7 @@ export function SubmitComplaintPage() {
   const [locationLoading, setLocationLoading] = useState(false)
   const [latitude, setLatitude] = useState<number | null>(null)
   const [longitude, setLongitude] = useState<number | null>(null)
+  const [locationAccuracy, setLocationAccuracy] = useState<number | null>(null)
   const [photos, setPhotos] = useState<PhotoFile[]>([])
   const [form, setForm] = useState({
     title: '',
@@ -55,6 +60,7 @@ export function SubmitComplaintPage() {
   useEffect(
     () => () => {
       photosRef.current.forEach((photo) => URL.revokeObjectURL(photo.preview))
+      cameraStream.current?.getTracks().forEach((track) => track.stop())
     },
     [],
   )
@@ -63,27 +69,82 @@ export function SubmitComplaintPage() {
     setForm((current) => ({ ...current, [field]: value }))
 
   const getLocation = () => {
+    if (!window.isSecureContext) {
+      setError(
+        'Live location detection requires HTTPS or localhost. Open this page over a secure connection or enter the coordinates manually.',
+      )
+      return
+    }
     if (!navigator.geolocation) {
       setError('Geolocation is not supported by this browser. Enter the location manually.')
       return
     }
     setLocationLoading(true)
+    setLocationAccuracy(null)
     setError('')
+    let settled = false
+
+    const applyPosition = (position: GeolocationPosition) => {
+      if (settled) return
+      const lat = position.coords.latitude
+      const lng = position.coords.longitude
+      if (
+        !Number.isFinite(lat) ||
+        !Number.isFinite(lng) ||
+        lat < -90 ||
+        lat > 90 ||
+        lng < -180 ||
+        lng > 180
+      ) {
+        setLocationLoading(false)
+        setError('The browser returned invalid coordinates. Please retry or select the location on the map.')
+        settled = true
+        return
+      }
+      settled = true
+      setLatitude(lat)
+      setLongitude(lng)
+      setLocationAccuracy(
+        Number.isFinite(position.coords.accuracy)
+          ? Math.max(0, position.coords.accuracy)
+          : null,
+      )
+      setLocationLoading(false)
+      setError('')
+    }
+
+    const locationErrorMessage = (locationError: GeolocationPositionError) =>
+      locationError.code === locationError.PERMISSION_DENIED
+        ? 'Location permission was denied. Allow location access for this site in browser settings, then press “Use current location” again.'
+        : locationError.code === locationError.POSITION_UNAVAILABLE
+          ? 'Location is unavailable. Enable device GPS/location services and turn on Wi-Fi, or select the location manually.'
+          : 'Location detection timed out. Move near a window or outdoors and try again.'
+
     navigator.geolocation.getCurrentPosition(
-      (position) => {
-        setLatitude(position.coords.latitude)
-        setLongitude(position.coords.longitude)
-        setLocationLoading(false)
-      },
-      (locationError) => {
-        setLocationLoading(false)
-        setError(
-          locationError.code === locationError.PERMISSION_DENIED
-            ? 'Location permission was denied. Select the location manually on the map.'
-            : 'Could not determine your location. Select it manually.',
+      applyPosition,
+      (firstError) => {
+        if (settled) return
+        if (firstError.code === firstError.PERMISSION_DENIED) {
+          settled = true
+          setLocationLoading(false)
+          setError(locationErrorMessage(firstError))
+          return
+        }
+
+        // Retry once using a faster network/GPS-assisted location if the
+        // high-accuracy request times out or cannot obtain a satellite fix.
+        navigator.geolocation.getCurrentPosition(
+          applyPosition,
+          (fallbackError) => {
+            if (settled) return
+            settled = true
+            setLocationLoading(false)
+            setError(locationErrorMessage(fallbackError))
+          },
+          { enableHighAccuracy: false, timeout: 20000, maximumAge: 5000 },
         )
       },
-      { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 },
+      { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 },
     )
   }
 
@@ -106,6 +167,98 @@ export function SubmitComplaintPage() {
     setPhotos((current) => [...current, ...selected].slice(0, 5))
     // Reset the input so the same file can be selected again after removal.
     if (fileInput.current) fileInput.current.value = ''
+  }
+
+  const openCamera = async () => {
+    setError('')
+    if (photos.length >= 5) {
+      setError('You can add up to 5 supporting photographs.')
+      return
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setError('Direct camera access is not supported by this browser.')
+      return
+    }
+    setCameraStarting(true)
+    setCameraOpen(true)
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
+        audio: false,
+      })
+      cameraStream.current = stream
+      if (cameraVideo.current) {
+        cameraVideo.current.srcObject = stream
+        await cameraVideo.current.play()
+      }
+    } catch (cameraError) {
+      setCameraOpen(false)
+      const denied =
+        cameraError instanceof DOMException &&
+        (cameraError.name === 'NotAllowedError' || cameraError.name === 'SecurityError')
+      setError(
+        denied
+          ? 'Camera permission was denied. Allow camera access in your browser and try again.'
+          : 'Could not access the camera. Check that it is available and not being used by another app.',
+      )
+    } finally {
+      setCameraStarting(false)
+    }
+  }
+
+  const closeCamera = () => {
+    cameraStream.current?.getTracks().forEach((track) => track.stop())
+    cameraStream.current = null
+    if (cameraVideo.current) cameraVideo.current.srcObject = null
+    setCameraOpen(false)
+  }
+
+  const capturePhoto = () => {
+    const video = cameraVideo.current
+    if (!video || !video.videoWidth || !video.videoHeight) {
+      setError('The camera is still starting. Please try again.')
+      return
+    }
+    if (photos.length >= 5) {
+      setError('You can add up to 5 supporting photographs.')
+      closeCamera()
+      return
+    }
+
+    const canvas = document.createElement('canvas')
+    canvas.width = video.videoWidth
+    canvas.height = video.videoHeight
+    const context = canvas.getContext('2d')
+    if (!context) {
+      setError('Could not capture the photograph.')
+      return
+    }
+    context.drawImage(video, 0, 0, canvas.width, canvas.height)
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) {
+          setError('Could not capture the photograph.')
+          return
+        }
+        if (blob.size > 10 * 1024 * 1024) {
+          setError('Each photograph must be 10 MB or smaller.')
+          return
+        }
+        const file = new File([blob], `road-safety-${Date.now()}.jpg`, {
+          type: 'image/jpeg',
+        })
+        const preview = URL.createObjectURL(file)
+        setPhotos((current) =>
+          current.length < 5 ? [...current, { file, preview }] : current,
+        )
+      },
+      'image/jpeg',
+      0.92,
+    )
   }
 
   const removePhoto = (index: number) => {
@@ -152,6 +305,17 @@ export function SubmitComplaintPage() {
     }
     if (latitude === null || longitude === null) {
       setError('Capture or select a GPS location before submission.')
+      return
+    }
+    if (
+      !Number.isFinite(latitude) ||
+      !Number.isFinite(longitude) ||
+      latitude < -90 ||
+      latitude > 90 ||
+      longitude < -180 ||
+      longitude > 180
+    ) {
+      setError('Enter a valid latitude between -90 and 90 and longitude between -180 and 180.')
       return
     }
     if (submitting) return
@@ -285,11 +449,17 @@ export function SubmitComplaintPage() {
             <Crosshair size={18} /> {locationLoading ? 'Getting location...' : 'Use current location'}
           </button>
           <div className="grid grid-cols-2 gap-3">
-            <input aria-label="Latitude" type="number" step="any" placeholder="Latitude" className="min-h-12 w-full rounded-xl border border-slate-300 px-3" value={latitude ?? ''} onChange={(event) => setLatitude(event.target.value ? Number(event.target.value) : null)} />
-            <input aria-label="Longitude" type="number" step="any" placeholder="Longitude" className="min-h-12 w-full rounded-xl border border-slate-300 px-3" value={longitude ?? ''} onChange={(event) => setLongitude(event.target.value ? Number(event.target.value) : null)} />
+            <input aria-label="Latitude" type="number" min="-90" max="90" step="any" placeholder="Latitude" className="min-h-12 w-full rounded-xl border border-slate-300 px-3" value={latitude ?? ''} onChange={(event) => { setLatitude(event.target.value ? Number(event.target.value) : null); setLocationAccuracy(null) }} />
+            <input aria-label="Longitude" type="number" min="-180" max="180" step="any" placeholder="Longitude" className="min-h-12 w-full rounded-xl border border-slate-300 px-3" value={longitude ?? ''} onChange={(event) => { setLongitude(event.target.value ? Number(event.target.value) : null); setLocationAccuracy(null) }} />
           </div>
+          {latitude !== null && longitude !== null && locationAccuracy !== null && (
+            <p className="text-xs text-slate-500">
+              Live GPS accuracy: approximately {Math.round(locationAccuracy)} m
+              {locationAccuracy > 100 ? ' — location may be approximate; verify the map marker.' : ''}
+            </p>
+          )}
           {latitude !== null && longitude !== null ? (
-            <LocationMap latitude={latitude} longitude={longitude} selectable onSelect={(lat, lng) => { setLatitude(lat); setLongitude(lng) }} />
+            <LocationMap latitude={latitude} longitude={longitude} selectable onSelect={(lat, lng) => { setLatitude(lat); setLongitude(lng); setLocationAccuracy(null) }} />
           ) : (
             <div className="grid min-h-48 place-items-center rounded-2xl border border-dashed border-slate-300 bg-slate-50 text-center text-sm text-slate-500">
               Select the current location or enter coordinates manually.
@@ -299,11 +469,31 @@ export function SubmitComplaintPage() {
       </div>
 
       <section className="rounded-2xl border border-slate-200 bg-white p-5">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div><h2 className="font-bold text-slate-900">Supporting photographs</h2><p className="mt-1 text-xs text-slate-500">Up to 5 JPG, PNG or WEBP images, 10 MB each.</p></div>
-          <button type="button" onClick={() => fileInput.current?.click()} className="flex min-h-11 items-center gap-2 rounded-xl bg-blue-50 px-4 text-sm font-semibold text-blue-700"><ImagePlus size={18} /> Add</button>
+          <div className="flex gap-2">
+            <button type="button" onClick={openCamera} className="flex min-h-11 flex-1 items-center justify-center gap-2 rounded-xl border border-blue-600 px-4 text-sm font-semibold text-blue-700 sm:flex-none"><Camera size={18} /> Camera</button>
+            <button type="button" onClick={() => fileInput.current?.click()} className="flex min-h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-blue-50 px-4 text-sm font-semibold text-blue-700 sm:flex-none"><ImagePlus size={18} /> Add</button>
+          </div>
         </div>
-        <input ref={fileInput} type="file" accept="image/jpeg,image/png,image/webp" capture="environment" multiple className="hidden" onChange={(event) => selectPhotos(event.target.files)} />
+        <input ref={fileInput} type="file" accept="image/jpeg,image/png,image/webp" multiple className="hidden" onChange={(event) => selectPhotos(event.target.files)} />
+        {cameraOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4" role="dialog" aria-modal="true" aria-label="Take a photograph">
+            <div className="w-full max-w-lg overflow-hidden rounded-2xl bg-slate-950 shadow-2xl">
+              <video
+                ref={cameraVideo}
+                autoPlay
+                playsInline
+                muted
+                className="aspect-[3/4] w-full bg-black object-contain sm:aspect-video"
+              />
+              <div className="flex gap-3 p-4">
+                <button type="button" onClick={closeCamera} className="min-h-12 flex-1 rounded-xl border border-slate-600 px-4 font-semibold text-white">Cancel</button>
+                <button type="button" onClick={capturePhoto} disabled={cameraStarting} className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 font-semibold text-white disabled:opacity-60"><Camera size={18} /> Capture photo</button>
+              </div>
+            </div>
+          </div>
+        )}
         {photos.length > 0 && (
           <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
             {photos.map((photo, index) => (
