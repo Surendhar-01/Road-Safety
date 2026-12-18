@@ -896,6 +896,20 @@ async def process_complaint(complaint_id: str) -> None:
             )
             _ensure_ok(complete_job, "mark job completed")
 
+            # 10. Phase 5: hidden risk discovery for semantic groups (best effort).
+            # Failure here never changes the completed complaint analysis/job.
+            if group_id:
+                try:
+                    from app.services.risk_discovery import create_discovery_for_group
+
+                    await create_discovery_for_group(group_id, source="auto")
+                except Exception as discovery_exc:
+                    logger.warning(
+                        "Phase 5 risk discovery skipped for group %s (%s)",
+                        group_id,
+                        type(discovery_exc).__name__,
+                    )
+
     except Exception as exc:
         error_code, error_message = _safe_failure(exc)
         logger.exception("AI processing failed for complaint %s (%s)", complaint_id, error_code)

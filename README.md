@@ -19,8 +19,17 @@ Implemented:
   - Background job processing (`ai_processing_jobs`) with statuses `pending|processing|completed|failed`, provider retries/timeouts, stale-job recovery on startup, and safe admin-triggered retries; complaint submission is never blocked by AI processing.
   - Role-shaped `/api/v1/ai/*` APIs and dashboard integrations for Citizen, Authority, and Admin.
   - Privacy/RLS: citizens reach AI results only through role-shaped backend endpoints (own complaints only, no other citizens' private data). Direct table reads for citizens on `complaint_groups`, `complaint_group_members`, and `risk_assessments` are denied by RLS.
+- **Phase 5 — hidden road risk discovery and intelligent investigation**:
+  - Automatic hidden-risk discovery for semantic complaint groups with at least two members, using Groq `openai/gpt-oss-120b` plus Phase 4 semantic/geographic grouping and risk evidence. Discoveries explain specific cross-complaint connections, separate citizen-reported observations, AI-detected findings, AI-inferred hypotheses, authority-verified findings, and missing information; each records model name, analysis timestamp, preliminary score/confidence, and one of 10 canonical risk categories.
+  - AI creates investigation proposals only in `pending_review` status; AI never approves, assigns, rejects complaints, publishes evidence requests, or declares official unsafety. Duplicate discovery/investigation creation is prevented by workflow checks and unique indexes.
+  - Authority investigation workbench (`/authority/investigations`): review discoveries/groups/complaints/evidence/AI reasoning/missing information; approve or reject with reason; assign only approved authority officers; start/update statuses; publish evidence requests with optional approximate target area and expiry (default 14 days, max 60); review citizen submissions; record conclusions; view audit trail.
+  - Citizen investigations page (`/citizen/investigations`): browse active evidence requests with approximate target areas, submit an optional photo plus short observation with explicit consent, track submission status, and view linked investigations/conclusions. Contributions are stored separately; original complaints are never modified. Expired requests are hidden from active lists and return 410.
+  - Risk Discoveries pages for citizens, authorities, and admins (`/citizen/risks`, `/authority/risks`, `/admin/risk`) with search/filter/sort, detail view, related group, supporting complaints/AI findings, evidence discipline, and investigation link; real DB records and empty states.
+  - Targeted in-app notifications (`/notifications`) with own-user read controls; no unsolicited mass notifications.
+  - Admin read-only investigation monitoring (`/admin/investigations`): discovery/investigation/evidence summaries, authority activity, recent actions, unresolved high-priority investigations; admin cannot mutate workflow or citizen-evidence records.
+  - Role-shaped `/api/v1/risks/*`, `/api/v1/investigations/*`, `/api/v1/evidence-requests/*`, and `/api/v1/notifications/*` APIs with JWT verification, approval-aware authority checks, validation, and privacy shaping.
 
-Not implemented yet (Phase 5/6 boundary; schema and placeholder endpoints only): auto investigations, evidence requests, public notifications, automatic recommendations, official verification workflows, final heatmaps. `/api/v1/investigations` and `/api/v1/recommendations` return `not_implemented`.
+Not implemented yet (Phase 6/7 boundary; `/api/v1/recommendations` remains a placeholder): final AI infrastructure recommendations, advanced analytics, system-wide interactive heatmaps, hotspot visualization, and final deployment/PWA.
 
 ## Local development
 
@@ -69,6 +78,7 @@ Apply the migrations in order (`database/migrations/`):
 4. `004_ai_complaint_analysis.sql` — Phase 4 AI tables, columns, indexes, RLS.
 5. `005_allow_admin_profile_role.sql` — restores `admin` in `profiles.role` check constraint on databases that drifted.
 6. `006_reconcile_phase4_schema.sql` — reconciles legacy live constraints/RLS with the application schema (complaint categories, observation types, evidence file types, group statuses, risk fields, citizen AI read policies).
+7. `007_phase5_investigations.sql` — Phase 5 discoveries, investigation/evidence reconciliation, citizen submissions, audit trail, notifications, unique duplicate-prevention indexes, approval-aware workflow RLS.
 
 Helper scripts in `backend/scripts/` (use `SUPABASE_DATABASE_URL` or the service-role key from the backend environment):
 
@@ -78,6 +88,7 @@ Helper scripts in `backend/scripts/` (use `SUPABASE_DATABASE_URL` or the service
 - `apply_ai_migration.py` — applies `004_ai_complaint_analysis.sql`.
 - `apply_admin_role_migration.py` — applies `005_allow_admin_profile_role.sql`.
 - `apply_reconciliation_migration.py` — applies `006_reconcile_phase4_schema.sql`.
+- `apply_phase5_migration.py` — applies `007_phase5_investigations.sql` and verifies tables/columns/indexes/policies.
 - `repair_rls.py` — repairs authority RLS policies (approval-aware).
 - `provision_role_account.py` — creates an approved authority/admin account using the service-role key.
 
@@ -85,14 +96,21 @@ All migrations are idempotent and safe to re-apply.
 
 ### Tests
 
-Offline backend suite (mocked Supabase, mocked AI providers incl. invalid JSON/429/timeouts, stdlib `unittest`):
+Offline backend suite (mocked Supabase, mocked AI providers incl. invalid JSON/429/timeouts, stdlib `unittest`; 118 tests including Phase 5 discovery, workflow, evidence requests, privacy, expiry, notifications, monitoring and duplicate prevention):
 
 ```powershell
 cd backend
-.\.venv\Scripts\python.exe -m unittest discover -s tests -t . -v
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"
 ```
 
-Live end-to-end integration test (starts a real Uvicorn server, creates `[TEST]` users/complaints, exercises real Groq text + real embeddings + real Supabase/RLS/Storage, then cleans up all temporary records):
+Live Phase 5 end-to-end workflow verification (starts a real Uvicorn server, creates `[TEST]` users/complaints, exercises real Groq text discovery + real embeddings + real Supabase/RLS/Storage through discovery → proposal → approve/assign/start → evidence request → citizen photo submission → review → expiry → completion → notifications → monitoring, then cleans up all temporary records). Latest run: 11/11 steps passed (including setup), cleanup verified no leftovers; no image was uploaded to complaints, so OpenAI vision was not exercised by this script:
+
+```powershell
+cd backend
+.\.venv\Scripts\python.exe scripts\live_phase5_workflow_test.py
+```
+
+Live Phase 4 end-to-end integration test (starts a real Uvicorn server, creates `[TEST]` users/complaints, exercises real Groq text + real embeddings + real Supabase/RLS/Storage, then cleans up all temporary records):
 
 ```powershell
 cd backend
@@ -118,6 +136,7 @@ npm run build
 
 ## Known limitations
 
-- **OpenAI vision billing blocker**: the configured OpenAI account currently returns HTTP 429 `insufficient_quota` ("You have no credits remaining"), so real `gpt-4.1` vision analysis has not been verified live. Model metadata (`GET /v1/models/gpt-4.1`) and request construction work; image logic is fully covered by offline mocked tests and the stub-vision live run. Real vision verification remains pending until OpenAI credits are added.
+- **OpenAI vision billing blocker**: the configured OpenAI account currently returns HTTP 429 `insufficient_quota` ("You have no credits remaining"), so real `gpt-4.1` vision analysis has not been verified live. Model metadata (`GET /v1/models/gpt-4.1`) and request construction work; image logic is fully covered by offline mocked tests and the stub-vision live run. Real vision verification remains pending until OpenAI credits are added. Phase 5's live workflow script does not rely on OpenAI vision (citizen contribution photos are stored securely but not sent to OpenAI).
+- Phase 6/7 items remain intentionally out of scope: final AI infrastructure recommendations, advanced analytics, system-wide interactive heatmaps, hotspot visualization, and final deployment/PWA.
 - First embedding call latency (model load) and Hugging Face unauthenticated-download warning.
 - Frontend production build emits a pre-existing bundle-size warning (>500 kB chunk, zod/antd).

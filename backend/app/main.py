@@ -6,13 +6,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.routes.ai import router as ai_router
+from app.api.routes.analytics import router as analytics_router
 from app.api.routes.auth import router as auth_router
 from app.api.routes.complaints import router as complaints_router
+from app.api.routes.dashboard import router as dashboard_router
+from app.api.routes.evidence_requests import router as evidence_requests_router
 from app.api.routes.health import router as health_router
-from app.api.routes.placeholders import (
-    investigations_router,
-    recommendations_router,
-)
+from app.api.routes.investigations import router as investigations_router
+from app.api.routes.notifications import router as notifications_router
+from app.api.routes.recommendations import router as recommendations_router
+from app.api.routes.risks import router as risks_router
 from app.api.routes.roles import router as roles_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging
@@ -66,8 +69,13 @@ app.include_router(health_router)
 
 api_router = APIRouter(prefix="/api/v1")
 api_router.include_router(ai_router)
+api_router.include_router(analytics_router)
 api_router.include_router(complaints_router)
+api_router.include_router(dashboard_router)
+api_router.include_router(evidence_requests_router)
 api_router.include_router(investigations_router)
+api_router.include_router(notifications_router)
+api_router.include_router(risks_router)
 api_router.include_router(recommendations_router)
 api_router.include_router(auth_router)
 api_router.include_router(roles_router)

@@ -1335,3 +1335,436 @@ def preliminary_risk(
             "group_confidence": group_confidence,
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: hidden road-risk discovery (cross-complaint reasoning)
+# ---------------------------------------------------------------------------
+RISK_DISCOVERY_CATEGORIES = (
+    "Pedestrian safety risk",
+    "Road infrastructure risk",
+    "Poor visibility risk",
+    "Night-time safety risk",
+    "Unsafe intersection risk",
+    "School-zone safety risk",
+    "Two-wheeler safety risk",
+    "Drainage and waterlogging risk",
+    "Road signage and marking risk",
+    "Other emerging road risks",
+)
+DISCOVERY_EVIDENCE_REQUEST_TYPES = (
+    "photo",
+    "observation",
+    "photo_and_observation",
+    "video",
+    "audio",
+    "multiple",
+)
+DISCOVERY_PRIORITIES = ("low", "medium", "high", "critical")
+
+
+def canonical_risk_category(value: Any) -> str:
+    text = str(value or "").strip()
+    if text in RISK_DISCOVERY_CATEGORIES:
+        return text
+    lowered = text.casefold()
+    rules = (
+        (("school", "children", "child"), "School-zone safety risk"),
+        (("pedestrian", "crossing", "footpath", "sidewalk", "walk"), "Pedestrian safety risk"),
+        (("night", "dark", "streetlight", "street light", "lighting"), "Night-time safety risk"),
+        (("visibility", "blind spot", "fog", "sight"), "Poor visibility risk"),
+        (("intersection", "junction", "crossroad", "roundabout"), "Unsafe intersection risk"),
+        (("two-wheeler", "two wheeler", "motorcycle", "bike", "cyclist", "rider"), "Two-wheeler safety risk"),
+        (("waterlog", "drain", "flood", "puddle", "standing water"), "Drainage and waterlogging risk"),
+        (("sign", "signage", "marking", "zebra", "lane"), "Road signage and marking risk"),
+        (("pothole", "road surface", "infrastructure", "pavement", "crack", "damaged road"), "Road infrastructure risk"),
+    )
+    for keys, category in rules:
+        if any(key in lowered for key in keys):
+            return category
+    return "Other emerging road risks"
+
+
+def canonical_evidence_request_type(value: Any) -> str:
+    text = str(value or "").strip().casefold()
+    if text in DISCOVERY_EVIDENCE_REQUEST_TYPES:
+        return text
+    if text in ("image", "photo", "photograph", "picture"):
+        return "photo"
+    if text in ("observation", "text", "written"):
+        return "observation"
+    if text in ("video", "audio"):
+        return text
+    if text in ("multiple", "mixed", "other"):
+        return "multiple"
+    return "photo_and_observation"
+
+
+def _coerce_text_list(value: Any, *, max_items: int = 10, max_len: int = 400) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return []
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if item is None:
+            continue
+        text = str(item).strip()[:max_len]
+        if not text:
+            continue
+        key = text.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(text)
+        if len(cleaned) >= max_items:
+            break
+    return cleaned
+
+
+class EvidenceRequestSuggestion(BaseModel):
+    requested_evidence_type: str = "photo_and_observation"
+    description: str = Field(min_length=3, max_length=500)
+    target_area_label: str | None = Field(default=None, max_length=300)
+    rationale: str | None = Field(default=None, max_length=500)
+
+    @field_validator("requested_evidence_type", mode="before")
+    @classmethod
+    def _clean_type(cls, value: Any) -> str:
+        return canonical_evidence_request_type(value)
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def _clean_description(cls, value: Any) -> str:
+        return _clean_required_text(value, 500)
+
+    @field_validator("target_area_label", "rationale", mode="before")
+    @classmethod
+    def _clean_optional(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        text = str(value).strip()[:500]
+        return text or None
+
+
+class HiddenRiskDiscovery(BaseModel):
+    """Structured output for hidden cross-complaint risk reasoning."""
+
+    title: str = Field(min_length=3, max_length=200)
+    description: str = Field(min_length=10, max_length=2000)
+    risk_category: str = Field(min_length=1, max_length=100)
+    risk_score: float = Field(ge=0, le=100)
+    confidence: float = Field(ge=0, le=1)
+    location_label: str | None = Field(default=None, max_length=300)
+    relationship_explanation: str = Field(min_length=10, max_length=2000)
+    discovery_explanation: str = Field(min_length=10, max_length=2000)
+    supporting_complaint_ids: list[str] = Field(default_factory=list)
+    supporting_evidence_ids: list[str] = Field(default_factory=list)
+    evidence_gaps: list[str] = Field(default_factory=list)
+    missing_information: list[str] = Field(default_factory=list)
+    evidence_sufficient: bool = True
+    investigation_reason: str = Field(min_length=10, max_length=1000)
+    investigation_priority: str = "medium"
+    evidence_request_suggestions: list[EvidenceRequestSuggestion] = Field(default_factory=list)
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _clean_title(cls, value: Any) -> str:
+        return _clean_required_text(value, 200)
+
+    @field_validator("description", "relationship_explanation", "discovery_explanation", mode="before")
+    @classmethod
+    def _clean_story(cls, value: Any) -> str:
+        return _clean_required_text(value, 2000)
+
+    @field_validator("risk_category", mode="before")
+    @classmethod
+    def _clean_category(cls, value: Any) -> str:
+        return canonical_risk_category(value)
+
+    @field_validator("risk_score", mode="before")
+    @classmethod
+    def _clean_score(cls, value: Any) -> float:
+        return max(0.0, min(100.0, float(str(value).strip().rstrip("%"))))
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _clean_confidence(cls, value: Any) -> float:
+        return max(0.0, min(1.0, _coerce_confidence(value)))
+
+    @field_validator("location_label", mode="before")
+    @classmethod
+    def _clean_location_label(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        text = str(value).strip()[:300]
+        return text or None
+
+    @field_validator("investigation_reason", mode="before")
+    @classmethod
+    def _clean_reason(cls, value: Any) -> str:
+        return _clean_required_text(value, 1000)
+
+    @field_validator("investigation_priority", mode="before")
+    @classmethod
+    def _clean_priority(cls, value: Any) -> str:
+        text = str(value or "medium").strip().casefold()
+        if text in ("urgent", "very high"):
+            return "critical"
+        return text if text in DISCOVERY_PRIORITIES else "medium"
+
+    @field_validator(
+        "supporting_complaint_ids",
+        "supporting_evidence_ids",
+        mode="before",
+    )
+    @classmethod
+    def _clean_ids(cls, value: Any) -> list[str]:
+        return _coerce_text_list(value, max_items=50, max_len=80)
+
+    @field_validator("evidence_gaps", "missing_information", mode="before")
+    @classmethod
+    def _clean_gaps(cls, value: Any) -> list[str]:
+        return _coerce_text_list(value, max_items=10, max_len=400)
+
+    @field_validator("evidence_sufficient", mode="before")
+    @classmethod
+    def _clean_sufficient(cls, value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().casefold() not in ("false", "no", "0", "insufficient")
+        return bool(value)
+
+    @field_validator("evidence_request_suggestions", mode="before")
+    @classmethod
+    def _clean_suggestions(cls, value: Any) -> list[Any]:
+        if value is None:
+            return []
+        if not isinstance(value, (list, tuple)):
+            return []
+        return list(value)[:5]
+
+
+DISCOVERY_SYSTEM_PROMPT = (
+    "You are a conservative road-safety risk-discovery analyst. You receive a "
+    "cluster of related citizen observations from RoadSage (already grouped by "
+    "semantic similarity and geographic proximity) together with AI text summaries, "
+    "AI-detected image findings and preliminary risk estimates. Your job is to "
+    "identify a potential HIDDEN road-safety risk that emerges from the COMBINATION "
+    "of these observations, and explain exactly how the specific observations relate. "
+    "Rules: (1) Use ONLY the provided complaint IDs and evidence IDs; never invent "
+    "complaints, evidence, measurements, locations or facts. (2) Clearly distinguish "
+    "citizen-reported observations, AI-detected image findings, and your own "
+    "AI-inferred potential risk. Never state that a road is officially unsafe or "
+    "that a risk is confirmed; use cautious wording such as 'possible' and "
+    "'preliminary'. (3) If the evidence is weak or incomplete, set evidence_sufficient "
+    "to false and list the exact missing information and evidence gaps. (4) Explain "
+    "the cross-complaint connection in relationship_explanation (for example, how "
+    "sudden braking, crossing difficulty, missing markings and poor visibility could "
+    "combine into a pedestrian risk near a school). Do not write generic summaries. "
+    "(5) Suggest at most 5 additional evidence requests that would help an authority "
+    "verify the risk; these are suggestions only and are never published automatically. "
+    "(6) You only suggest an investigation; an authorised authority must approve it. "
+    "Return one JSON object with exactly these fields: title, description, "
+    "risk_category (choose one of: " + "; ".join(RISK_DISCOVERY_CATEGORIES) + "), "
+    "risk_score (0-100 preliminary), confidence (0.0-1.0), location_label, "
+    "relationship_explanation, discovery_explanation, supporting_complaint_ids "
+    "(array of provided complaint UUIDs), supporting_evidence_ids (array of provided "
+    "evidence IDs), evidence_gaps (array of strings), missing_information (array of "
+    "strings), evidence_sufficient (boolean), investigation_reason (why an authority "
+    "should investigate), investigation_priority (low|medium|high|critical), and "
+    "evidence_request_suggestions (array of objects with requested_evidence_type "
+    "(photo|observation|photo_and_observation|video|audio|multiple), description, "
+    "target_area_label, rationale)."
+)
+
+
+async def discover_hidden_risk(group_context: dict[str, Any]) -> dict[str, Any]:
+    """Run Groq cross-complaint reasoning for one semantic complaint group."""
+    settings = get_settings()
+    if not settings.groq_api_key:
+        raise AIConfigurationError("GROQ_API_KEY is not configured")
+    prompt = json.dumps(group_context, ensure_ascii=False)
+    result = await _structured_completion(
+        url=GROQ_CHAT_URL,
+        api_key=settings.groq_api_key,
+        model=settings.groq_model,
+        messages=[
+            {"role": "system", "content": DISCOVERY_SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ],
+        provider="groq",
+        schema=HiddenRiskDiscovery,
+        timeout=45.0,
+    )
+    payload = result.model_dump()
+    payload["model"] = settings.groq_model
+    return payload
+
+# ---------------------------------------------------------------------------
+# Phase 6: evidence-based road-safety recommendations (Groq)
+# ---------------------------------------------------------------------------
+_RECOMMENDATION_GUARANTEE_RE = re.compile(
+    r"\b("
+    r"guarantee[sd]?|guaranteed|guaranteeing|"
+    r"eliminates?\s+(?:all\s+)?accidents?|"
+    r"will\s+prevent\s+(?:all\s+)?accidents?|"
+    r"100%\s*(?:safe|effective|guaranteed)|"
+    r"accident[-\s]?free|zero\s+accidents?"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+_NEGATION_PREFIXES = (
+    "not ", "no ", "never ", "cannot ", "can't ", "doesn't ", "don't ",
+    "without ", "isn't ", "won't ", "does not ", "cannot guarantee",
+)
+
+
+def _has_guarantee_claim(text: str) -> bool:
+    for match in _RECOMMENDATION_GUARANTEE_RE.finditer(text or ""):
+        prefix = text[max(0, match.start() - 30):match.start()].casefold()
+        if any(neg in prefix for neg in _NEGATION_PREFIXES):
+            continue
+        return True
+    return False
+
+
+class RecommendationDraft(BaseModel):
+    """One evidence-based recommendation produced for a risk discovery."""
+
+    recommendation_title: str = Field(min_length=3, max_length=200)
+    recommendation_description: str = Field(min_length=15, max_length=2000)
+    supporting_evidence: list[str] = Field(min_length=1, max_length=12)
+    expected_safety_benefit: str = Field(min_length=10, max_length=1000)
+    suggested_priority: str = "medium"
+    confidence: float = Field(ge=0, le=1)
+    limitations: list[str] = Field(default_factory=list, max_length=10)
+
+    @field_validator("recommendation_title", mode="before")
+    @classmethod
+    def _clean_title(cls, value: Any) -> str:
+        return _clean_required_text(value, 200)
+
+    @field_validator("recommendation_description", mode="before")
+    @classmethod
+    def _clean_description(cls, value: Any) -> str:
+        return _clean_required_text(value, 2000)
+
+    @field_validator("expected_safety_benefit", mode="before")
+    @classmethod
+    def _clean_benefit(cls, value: Any) -> str:
+        return _clean_required_text(value, 1000)
+
+    @field_validator("supporting_evidence", mode="before")
+    @classmethod
+    def _clean_evidence(cls, value: Any) -> list[str]:
+        return _coerce_text_list(value, max_items=12, max_len=500)
+
+    @field_validator("limitations", mode="before")
+    @classmethod
+    def _clean_limitations(cls, value: Any) -> list[str]:
+        items = _coerce_text_list(value, max_items=10, max_len=500)
+        if not items:
+            items = [
+                "Preliminary AI analysis based on available reports; on-site authority "
+                "assessment is required before implementation."
+            ]
+        return items
+
+    @field_validator("suggested_priority", mode="before")
+    @classmethod
+    def _clean_priority(cls, value: Any) -> str:
+        text = str(value or "medium").strip().casefold()
+        if text in ("urgent", "very high"):
+            return "critical"
+        return text if text in DISCOVERY_PRIORITIES else "medium"
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _clean_confidence(cls, value: Any) -> float:
+        return max(0.0, min(1.0, _coerce_confidence(value)))
+
+    @model_validator(mode="after")
+    def _validate_evidence_and_wording(self) -> "RecommendationDraft":
+        evidence = [item.strip() for item in self.supporting_evidence if item.strip()]
+        if len(evidence) < 1:
+            raise ValueError("A recommendation requires supporting evidence")
+        self.supporting_evidence = evidence
+        combined = " ".join(
+            [
+                self.recommendation_title,
+                self.recommendation_description,
+                self.expected_safety_benefit,
+                *self.supporting_evidence,
+                *self.limitations,
+            ]
+        )
+        if _has_guarantee_claim(combined):
+            raise ValueError(
+                "Recommendation must not claim guaranteed accident prevention"
+            )
+        return self
+
+
+class RecommendationBundle(BaseModel):
+    """Structured output for one risk discovery recommendation generation."""
+
+    recommendations: list[RecommendationDraft] = Field(min_length=1, max_length=5)
+
+
+RECOMMENDATION_SYSTEM_PROMPT = (
+    "You are a conservative road-safety intelligence analyst supporting authorised "
+    "local-government road-safety officers. You receive an evidence bundle for ONE "
+    "preliminary risk discovery: the discovery itself, supporting citizen complaints, "
+    "grouping information, AI text findings, AI image findings, preliminary risk "
+    "assessments, any authority investigation status/conclusion, geographic hotspot "
+    "information and missing-infrastructure/evidence gaps. Produce 1 to 5 practical, "
+    "evidence-based recommendations an authority could consider. Strict rules: "
+    "(1) Use ONLY the provided evidence. Never invent complaints, photos, measurements, "
+    "locations, statistics, budgets or facts. (2) Every recommendation MUST include "
+    "non-empty supporting_evidence citing specific provided evidence (for example a "
+    "discovery finding, complaint observations, a risk assessment, an image finding, "
+    "an investigation conclusion or an evidence gap). Do not write a recommendation "
+    "without supporting evidence. (3) Distinguish preliminary AI inferences from "
+    "reported observations and authority-verified findings. Use cautious wording such "
+    "as 'assess', 'evaluate', 'review', 'consider' and 'may help reduce'. (4) Never "
+    "claim a recommendation guarantees accident prevention, eliminates accidents, "
+    "makes a road 100% safe or is an approved government decision. (5) Always list "
+    "concrete limitations and uncertainty in limitations. (6) suggested_priority must "
+    "be one of low, medium, high, critical. (7) confidence must be 0.0-1.0. Return one "
+    "JSON object with exactly one field: recommendations, an array of 1-5 objects, each "
+    "with exactly: recommendation_title, recommendation_description, "
+    "supporting_evidence (array of strings), expected_safety_benefit, "
+    "suggested_priority, confidence, limitations (array of strings). "
+    "Suggested measures can include things like assessing marked pedestrian crossings, "
+    "evaluating street lighting, reviewing pedestrian visibility, assessing warning "
+    "signs, or conducting an on-site road-safety inspection only when supported by the "
+    "provided evidence."
+)
+
+
+async def generate_recommendations(evidence_bundle: dict[str, Any]) -> dict[str, Any]:
+    """Run Groq evidence-based recommendation generation for one risk discovery."""
+    settings = get_settings()
+    if not settings.groq_api_key:
+        raise AIConfigurationError("GROQ_API_KEY is not configured")
+    prompt = json.dumps(evidence_bundle, ensure_ascii=False)
+    result = await _structured_completion(
+        url=GROQ_CHAT_URL,
+        api_key=settings.groq_api_key,
+        model=settings.groq_model,
+        messages=[
+            {"role": "system", "content": RECOMMENDATION_SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ],
+        provider="groq",
+        schema=RecommendationBundle,
+        timeout=45.0,
+    )
+    payload = result.model_dump()
+    payload["model"] = settings.groq_model
+    return payload
