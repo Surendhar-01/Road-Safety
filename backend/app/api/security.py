@@ -2,6 +2,7 @@ from fastapi import Header, HTTPException, status
 import httpx
 
 from app.core.config import get_settings
+from app.core.http import pooled_http_client
 
 
 async def get_authenticated_user(authorization: str | None = Header(default=None)) -> dict:
@@ -19,13 +20,14 @@ async def get_authenticated_user(authorization: str | None = Header(default=None
         )
 
     token = authorization.removeprefix("Bearer ").strip()
-    async with httpx.AsyncClient(timeout=15) as client:
+    async with pooled_http_client(15.0) as client:
         response = await client.get(
             f"{settings.supabase_url.rstrip('/')}/auth/v1/user",
             headers={
                 "apikey": settings.supabase_anon_key,
                 "Authorization": f"Bearer {token}",
             },
+            timeout=15.0,
         )
 
     if response.status_code in (401, 403):
@@ -47,7 +49,27 @@ async def get_authenticated_user(authorization: str | None = Header(default=None
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authenticated user is missing",
         )
-    return {"id": user_id, "email": user.get("email"), "access_token": token}
+    authenticated = {"id": user_id, "email": user.get("email"), "access_token": token}
+    # Enforce suspension at the shared API boundary so an existing, otherwise
+    # valid Supabase session cannot continue calling protected backend routes.
+    async with pooled_http_client(15.0) as client:
+        profile_response = await client.get(
+            f"{settings.supabase_url.rstrip('/')}/rest/v1/profiles",
+            params={"id": f"eq.{user_id}", "select": "account_status"},
+            headers={
+                "apikey": settings.supabase_anon_key,
+                "Authorization": f"Bearer {token}",
+            },
+            timeout=15.0,
+        )
+    if profile_response.status_code != 200:
+        raise HTTPException(status_code=503, detail="Could not verify account status")
+    profile_rows = profile_response.json()
+    if not profile_rows:
+        raise HTTPException(status_code=403, detail="Account profile is unavailable")
+    if profile_rows[0].get("account_status", "active") == "suspended":
+        raise HTTPException(status_code=403, detail="This account is suspended. Contact RoadSage support.")
+    return authenticated
 
 
 def authorize_profile_role(profile: dict) -> str:
@@ -68,7 +90,7 @@ def authorize_profile_role(profile: dict) -> str:
 
 async def get_authority_user(user: dict) -> dict:
     settings = get_settings()
-    async with httpx.AsyncClient(timeout=15) as client:
+    async with pooled_http_client(15.0) as client:
         response = await client.get(
             f"{settings.supabase_url.rstrip('/')}/rest/v1/profiles",
             params={
@@ -79,6 +101,7 @@ async def get_authority_user(user: dict) -> dict:
                 "apikey": settings.supabase_anon_key,
                 "Authorization": f"Bearer {user['access_token']}",
             },
+            timeout=15.0,
         )
     if response.status_code != 200:
         raise HTTPException(

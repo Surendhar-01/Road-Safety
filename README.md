@@ -28,8 +28,18 @@ Implemented:
   - Targeted in-app notifications (`/notifications`) with own-user read controls; no unsolicited mass notifications.
   - Admin read-only investigation monitoring (`/admin/investigations`): discovery/investigation/evidence summaries, authority activity, recent actions, unresolved high-priority investigations; admin cannot mutate workflow or citizen-evidence records.
   - Role-shaped `/api/v1/risks/*`, `/api/v1/investigations/*`, `/api/v1/evidence-requests/*`, and `/api/v1/notifications/*` APIs with JWT verification, approval-aware authority checks, validation, and privacy shaping.
+- **Phase 6 — intelligence dashboards, risk map, hotspots, AI recommendations and analytics**:
+  - Authority Intelligence Dashboard (`/authority/dashboard`) computed from real database rows: total complaints/discoveries, high/critical-risk locations, pending/active/completed investigations, pending evidence requests, recommendations awaiting review, recent discoveries, latest investigation updates, high-priority locations, and recent authority activity (investigation actions plus recommendation reviews).
+  - Admin Intelligence Dashboard (`/admin/dashboard`, admin only): complaints, citizens, authorities, discoveries, hotspots, investigation/recommendation statistics, AI processing job/analysis statistics, user management overview, authority activity, discovery/investigation monitoring, and system health. Admin remains read-only for Phase 6 workflows.
+  - Interactive risk map (`/authority/map`, `/admin/map`) using Leaflet + OpenStreetMap with marker clustering, risk/complaint/investigation/hotspot/evidence-needed markers, green/yellow/orange/red risk levels, date/category/severity/investigation-status filters, location search, popups, and links to detail pages. Markers use only stored coordinates and expose no private addresses, descriptions, or citizen identities.
+  - Geographic hotspot analysis (`GET /api/v1/risks/hotspots`) using DBSCAN with haversine distance over conservative compatible-category families (`pedestrian_and_school`, `road_surface_and_drainage`, `visibility_and_night`, `intersection_and_signage`, `two_wheeler`, `other`). Nearby unrelated risks are never combined; hotspots include score/confidence/level, deduplicated supporting complaints, investigation findings, time period, and explicit preliminary/not-officially-confirmed disclaimers.
+  - Evidence-based AI recommendations using the existing Groq `openai/gpt-oss-120b` service and Pydantic validation: per-discovery or batch generation, generation skipped when evidence is insufficient or recommendations already exist, structured title/description/supporting evidence/benefit/priority/confidence/limitations, no auto-approval and no accident-prevention guarantee. Statuses `pending_review → approved|rejected`, `approved → in_progress|completed`, `in_progress → completed`; rejection requires a review comment.
+  - Authority Recommendation management (`/authority/recommendations`): view evidence, review, approve, reject, edit, comment, and update status with reviewer/modifier/timestamps recorded; admins have read-only access (`/admin/recommendations`); citizens and unapproved/pending authorities are denied.
+  - Analytics (`/authority/analytics`, `/admin/analytics`) with Recharts charts (complaints by category/severity/status, risk levels, discoveries over time, hotspot distribution, investigation status, recommendations by status, monthly complaint trends), date/location/category/severity/investigation-status filters, and authorized CSV export for `complaints`, `risks`, `investigations`, `recommendations`, and `hotspots` with formula-injection neutralization and privacy-safe complaint columns.
+  - Citizen dashboard integration: linked discoveries, investigation progress, active evidence-request updates, notifications, and final investigation findings, with strict cross-citizen privacy.
+  - Migration `008_phase6_intelligence.sql` reconciles the legacy `recommendations` table in place (no data deleted), adds geographic/analytical indexes and recommendation RLS; `009_phase6_rls_helpers.sql` fixes citizen-scoped RLS reads on `risk_discoveries`/`investigations` via a security-definer ownership helper without exposing grouping tables.
 
-Not implemented yet (Phase 6/7 boundary; `/api/v1/recommendations` remains a placeholder): final AI infrastructure recommendations, advanced analytics, system-wide interactive heatmaps, hotspot visualization, and final deployment/PWA.
+Not implemented yet (Phase 7 boundary): final deployment/PWA/offline support and production hosting hardening.
 
 ## Local development
 
@@ -79,6 +89,8 @@ Apply the migrations in order (`database/migrations/`):
 5. `005_allow_admin_profile_role.sql` — restores `admin` in `profiles.role` check constraint on databases that drifted.
 6. `006_reconcile_phase4_schema.sql` — reconciles legacy live constraints/RLS with the application schema (complaint categories, observation types, evidence file types, group statuses, risk fields, citizen AI read policies).
 7. `007_phase5_investigations.sql` — Phase 5 discoveries, investigation/evidence reconciliation, citizen submissions, audit trail, notifications, unique duplicate-prevention indexes, approval-aware workflow RLS.
+8. `008_phase6_intelligence.sql` — Phase 6 in-place reconciliation of `recommendations`, recommendation columns/constraints/indexes/RLS, and geographic/analytical indexes.
+9. `009_phase6_rls_helpers.sql` — security-definer `citizen_owns_complaint_group()` helper and corrected citizen read policies on `risk_discoveries` and `investigations`.
 
 Helper scripts in `backend/scripts/` (use `SUPABASE_DATABASE_URL` or the service-role key from the backend environment):
 
@@ -89,6 +101,8 @@ Helper scripts in `backend/scripts/` (use `SUPABASE_DATABASE_URL` or the service
 - `apply_admin_role_migration.py` — applies `005_allow_admin_profile_role.sql`.
 - `apply_reconciliation_migration.py` — applies `006_reconcile_phase4_schema.sql`.
 - `apply_phase5_migration.py` — applies `007_phase5_investigations.sql` and verifies tables/columns/indexes/policies.
+- `apply_phase6_migration.py` — applies `008_phase6_intelligence.sql` and verifies recommendation columns/constraints/indexes/policies/grants.
+- `apply_phase6_rls_migration.py` — applies `009_phase6_rls_helpers.sql`.
 - `repair_rls.py` — repairs authority RLS policies (approval-aware).
 - `provision_role_account.py` — creates an approved authority/admin account using the service-role key.
 
@@ -96,11 +110,18 @@ All migrations are idempotent and safe to re-apply.
 
 ### Tests
 
-Offline backend suite (mocked Supabase, mocked AI providers incl. invalid JSON/429/timeouts, stdlib `unittest`; 118 tests including Phase 5 discovery, workflow, evidence requests, privacy, expiry, notifications, monitoring and duplicate prevention):
+Offline backend suite (mocked Supabase, mocked AI providers incl. invalid JSON/429/timeouts, stdlib `unittest`; 143 tests including Phase 5 discovery/workflow/evidence/privacy/notifications/monitoring and Phase 6 dashboards, map, hotspots, recommendations, analytics, CSV export and RLS shaping):
 
 ```powershell
 cd backend
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"
+```
+
+Live Phase 6 intelligence end-to-end verification (starts a real Uvicorn server, creates `[TEST]` users/complaints/groups/discoveries/investigations, exercises real Groq recommendation generation, dashboards, map markers/filters, hotspots, recommendation review/edit/status, analytics, CSV exports, direct PostgREST RLS and citizen privacy, then cleans up all temporary records). Latest run: 11/11 steps passed, cleanup verified no leftovers; OpenAI vision was not exercised (not part of Phase 6):
+
+```powershell
+cd backend
+.\.venv\Scripts\python.exe scripts\live_phase6_intelligence_test.py
 ```
 
 Live Phase 5 end-to-end workflow verification (starts a real Uvicorn server, creates `[TEST]` users/complaints, exercises real Groq text discovery + real embeddings + real Supabase/RLS/Storage through discovery → proposal → approve/assign/start → evidence request → citizen photo submission → review → expiry → completion → notifications → monitoring, then cleans up all temporary records). Latest run: 11/11 steps passed (including setup), cleanup verified no leftovers; no image was uploaded to complaints, so OpenAI vision was not exercised by this script:
@@ -134,9 +155,16 @@ npm run lint
 npm run build
 ```
 
+On this Windows machine, `npm run lint` (oxlint native `.node` binding) is blocked by Application Control (`ERR_DLOPEN_FAILED`); TypeScript checks and the production build pass (build emits a pre-existing bundle-size warning). `rollup` is aliased to `@rollup/wasm-node` in `frontend/package.json` for the same reason.
+
+## Demo data
+
+`backend/scripts/seed_demo_data.py --confirm-demo` seeds clearly labelled `[DEMO]` records (6 complaints, 3 groups, 3 discoveries, 3 investigations, 2 evidence requests, 3 recommendations, 3 notifications, and 1 preliminary hotspot) into the configured Supabase project without touching real profiles; `--remove-demo` removes those fixed records. Demo records use stored coordinates when available or an explicitly marked synthetic demo location.
+
 ## Known limitations
 
-- **OpenAI vision billing blocker**: the configured OpenAI account currently returns HTTP 429 `insufficient_quota` ("You have no credits remaining"), so real `gpt-4.1` vision analysis has not been verified live. Model metadata (`GET /v1/models/gpt-4.1`) and request construction work; image logic is fully covered by offline mocked tests and the stub-vision live run. Real vision verification remains pending until OpenAI credits are added. Phase 5's live workflow script does not rely on OpenAI vision (citizen contribution photos are stored securely but not sent to OpenAI).
-- Phase 6/7 items remain intentionally out of scope: final AI infrastructure recommendations, advanced analytics, system-wide interactive heatmaps, hotspot visualization, and final deployment/PWA.
+- **OpenAI vision billing blocker**: the configured OpenAI account currently returns HTTP 429 `insufficient_quota` ("You have no credits remaining"), so real `gpt-4.1` vision analysis has not been verified live. Model metadata (`GET /v1/models/gpt-4.1`) and request construction work; image logic is fully covered by offline mocked tests and the stub-vision live run. Real vision verification remains pending until OpenAI credits are added. Phase 6's live verification script does not rely on OpenAI vision.
+- Phase 7 items remain intentionally out of scope: final deployment/PWA/offline support and production hosting hardening.
+- Groq free-tier rate limiting can return HTTP 429 during rapid batch recommendation generation; the backend retries with backoff (up to 5 attempts for recommendation generation) and surfaces a 502 only if all attempts fail.
 - First embedding call latency (model load) and Hugging Face unauthenticated-download warning.
 - Frontend production build emits a pre-existing bundle-size warning (>500 kB chunk, zod/antd).

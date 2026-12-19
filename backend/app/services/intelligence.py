@@ -7,6 +7,7 @@ produced anywhere in this module.
 
 from __future__ import annotations
 
+import asyncio
 import calendar
 from datetime import datetime, timezone
 from typing import Any
@@ -158,23 +159,33 @@ def _public_actor(profile: dict[str, Any] | None) -> dict[str, Any] | None:
 # Authority dashboard
 # ---------------------------------------------------------------------------
 async def get_authority_dashboard() -> dict[str, Any]:
-    complaints = await get_all_rows(
-        "complaints",
-        {
-            "select": (
-                "id,title,category,severity,status,latitude,longitude,road_name,"
-                "created_at,updated_at"
-            )
-        },
-    )
-    discoveries = await get_all_rows("risk_discoveries", {"select": "*"})
-    investigations = await get_all_rows("investigations", {"select": "*"})
-    evidence_requests = await get_all_rows("evidence_requests", {"select": "*"})
-    recommendations = await get_all_rows("recommendations", {"select": "*"})
-    profiles = await _load_profiles()
-    recent_actions = await get_rows(
-        "investigation_actions",
-        {"select": "*", "order": "created_at.desc", "limit": "20"},
+    (
+        complaints,
+        discoveries,
+        investigations,
+        evidence_requests,
+        recommendations,
+        profiles,
+        recent_actions,
+    ) = await asyncio.gather(
+        get_all_rows(
+            "complaints",
+            {
+                "select": (
+                    "id,title,category,severity,status,latitude,longitude,road_name,"
+                    "created_at,updated_at"
+                )
+            },
+        ),
+        get_all_rows("risk_discoveries", {"select": "*"}),
+        get_all_rows("investigations", {"select": "*"}),
+        get_all_rows("evidence_requests", {"select": "*"}),
+        get_all_rows("recommendations", {"select": "*"}),
+        _load_profiles(),
+        get_rows(
+            "investigation_actions",
+            {"select": "*", "order": "created_at.desc", "limit": "20"},
+        ),
     )
     profiles_by_id = _profile_map(profiles)
     investigation_by_discovery = _count_investigation_map(investigations)
@@ -357,23 +368,38 @@ async def get_authority_dashboard() -> dict[str, Any]:
 # Admin dashboard
 # ---------------------------------------------------------------------------
 async def get_admin_dashboard() -> dict[str, Any]:
-    profiles = await _load_profiles()
-    complaints = await get_all_rows(
-        "complaints",
-        {"select": "id,title,category,severity,status,created_at,updated_at"},
+    (
+        profiles,
+        complaints,
+        hotspot_context,
+        investigations,
+        evidence_requests,
+        evidence_submissions,
+        recommendations,
+        groups,
+        jobs,
+        analyses,
+        actions,
+    ) = await asyncio.gather(
+        _load_profiles(),
+        get_all_rows(
+            "complaints",
+            {"select": "id,title,category,severity,status,created_at,updated_at"},
+        ),
+        load_hotspot_context(),
+        get_all_rows("investigations", {"select": "*"}),
+        get_all_rows("evidence_requests", {"select": "*"}),
+        get_all_rows("evidence_submissions", {"select": "id,status,created_at"}),
+        get_all_rows("recommendations", {"select": "*"}),
+        get_all_rows("complaint_groups", {"select": "id,group_status,created_at"}),
+        get_all_rows("ai_processing_jobs", {"select": "*"}),
+        get_all_rows(
+            "complaint_ai_analyses",
+            {"select": "id,complaint_id,status,human_review_required,analyzed_at,created_at,updated_at"},
+        ),
+        get_all_rows("investigation_actions", {"select": "*"}),
     )
-    discoveries, investigation_map = await load_hotspot_context()
-    investigations = await get_all_rows("investigations", {"select": "*"})
-    evidence_requests = await get_all_rows("evidence_requests", {"select": "*"})
-    evidence_submissions = await get_all_rows("evidence_submissions", {"select": "id,status,created_at"})
-    recommendations = await get_all_rows("recommendations", {"select": "*"})
-    groups = await get_all_rows("complaint_groups", {"select": "id,group_status,created_at"})
-    jobs = await get_all_rows("ai_processing_jobs", {"select": "*"})
-    analyses = await get_all_rows(
-        "complaint_ai_analyses",
-        {"select": "id,complaint_id,status,human_review_required,analyzed_at,created_at,updated_at"},
-    )
-    actions = await get_all_rows("investigation_actions", {"select": "*"})
+    discoveries, investigation_map = hotspot_context
 
     hotspots = find_hotspots(discoveries, investigations_by_discovery=investigation_map)
     profiles_by_id = _profile_map(profiles)
@@ -723,27 +749,37 @@ async def get_admin_dashboard() -> dict[str, Any]:
 # Interactive road risk map
 # ---------------------------------------------------------------------------
 async def get_risk_map(filters: dict[str, Any]) -> dict[str, Any]:
-    complaints = await get_all_rows(
-        "complaints",
-        {
-            "select": (
-                "id,title,category,severity,status,latitude,longitude,road_name,"
-                "address,created_at,updated_at"
-            )
-        },
+    (
+        complaints,
+        discoveries,
+        investigations,
+        groups,
+        evidence_requests,
+        memberships,
+        profiles,
+    ) = await asyncio.gather(
+        get_all_rows(
+            "complaints",
+            {
+                "select": (
+                    "id,title,category,severity,status,latitude,longitude,road_name,"
+                    "address,created_at,updated_at"
+                )
+            },
+        ),
+        get_all_rows("risk_discoveries", {"select": "*"}),
+        get_all_rows("investigations", {"select": "*"}),
+        get_all_rows(
+            "complaint_groups",
+            {"select": "id,group_title,road_segment,latitude,longitude,updated_at"},
+        ),
+        get_all_rows("evidence_requests", {"select": "*"}),
+        get_all_rows(
+            "complaint_group_members",
+            {"select": "complaint_group_id,complaint_id"},
+        ),
+        _load_profiles(),
     )
-    discoveries = await get_all_rows("risk_discoveries", {"select": "*"})
-    investigations = await get_all_rows("investigations", {"select": "*"})
-    groups = await get_all_rows(
-        "complaint_groups",
-        {"select": "id,group_title,road_segment,latitude,longitude,updated_at"},
-    )
-    evidence_requests = await get_all_rows("evidence_requests", {"select": "*"})
-    memberships = await get_all_rows(
-        "complaint_group_members",
-        {"select": "complaint_group_id,complaint_id"},
-    )
-    profiles = await _load_profiles()
 
     group_map = {str(row["id"]): row for row in groups if row.get("id")}
     discovery_by_id = {str(row["id"]): row for row in discoveries if row.get("id")}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from uuid import UUID
 
@@ -11,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from app.api.routes.auth import get_profile_for_user
 from app.api.security import authorize_profile_role, get_authenticated_user
 from app.core.config import get_settings
+from app.core.http import pooled_http_client
 from app.services.ai import EMBEDDING_MODEL_NAME, embedding_model_available
 from app.services.ai_processing import is_processing, schedule_analysis
 
@@ -63,14 +65,17 @@ async def _service_request(
     *,
     params: dict[str, Any] | None = None,
     json_body: Any = None,
+    client: httpx.AsyncClient | None = None,
 ) -> httpx.Response:
     settings = get_settings()
     headers = _service_headers()
-    async with httpx.AsyncClient(timeout=20.0) as client:
+    url = f"{settings.supabase_url.rstrip('/')}/rest/v1/{table}"
+
+    async def _send(active_client: httpx.AsyncClient) -> httpx.Response:
         try:
-            return await client.request(
+            return await active_client.request(
                 method,
-                f"{settings.supabase_url.rstrip('/')}/rest/v1/{table}",
+                url,
                 params=params,
                 json=json_body,
                 headers=headers,
@@ -81,9 +86,19 @@ async def _service_request(
                 detail="Could not reach the database service",
             ) from None
 
+    if client is not None:
+        return await _send(client)
+    async with pooled_http_client(20.0) as owned_client:
+        return await _send(owned_client)
 
-async def _get_rows(table: str, params: dict[str, Any]) -> list[dict[str, Any]]:
-    response = await _service_request("GET", table, params=params)
+
+async def _get_rows(
+    table: str,
+    params: dict[str, Any],
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> list[dict[str, Any]]:
+    response = await _service_request("GET", table, params=params, client=client)
     if response.status_code != 200:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -93,10 +108,15 @@ async def _get_rows(table: str, params: dict[str, Any]) -> list[dict[str, Any]]:
     return data if isinstance(data, list) else []
 
 
-async def _load_complaint(complaint_id: str) -> dict[str, Any]:
+async def _load_complaint(
+    complaint_id: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
     rows = await _get_rows(
         "complaints",
         {"id": f"eq.{complaint_id}", "select": "*", "limit": "1"},
+        client=client,
     )
     if not rows:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Complaint not found")
@@ -367,94 +387,117 @@ async def get_analysis(
     user: dict = Depends(get_authenticated_user),
 ):
     complaint_id = _validate_uuid(complaint_id, "complaint id")
-    role, _ = await _get_role(user)
-    complaint = await _load_complaint(complaint_id)
-    _ensure_complaint_access(role, user, complaint)
-
-    analysis_rows = await _get_rows(
-        "complaint_ai_analyses",
-        {"complaint_id": f"eq.{complaint_id}", "limit": "1"},
-    )
-    analysis = analysis_rows[0] if analysis_rows else None
-    job_rows = await _get_rows(
-        "ai_processing_jobs",
-        {"complaint_id": f"eq.{complaint_id}", "limit": "1"},
-    )
-    job = job_rows[0] if job_rows else None
-    risk_rows = await _get_rows(
-        "risk_assessments",
-        {
-            "complaint_id": f"eq.{complaint_id}",
-            "order": "assessed_at.desc",
-            "limit": "1",
-        },
-    )
-    risk = risk_rows[0] if risk_rows else None
-
-    membership_rows = await _get_rows(
-        "complaint_group_members",
-        {"complaint_id": f"eq.{complaint_id}", "limit": "1"},
-    )
-    related_group: dict[str, Any] | None = None
-    if membership_rows:
-        membership = membership_rows[0]
-        group_rows = await _get_rows(
-            "complaint_groups",
-            {"id": f"eq.{membership['complaint_group_id']}", "limit": "1"},
+    async with pooled_http_client(20.0) as client:
+        (role, _profile), complaint = await asyncio.gather(
+            _get_role(user),
+            _load_complaint(complaint_id, client=client),
         )
-        if group_rows:
-            group = group_rows[0]
-            all_members = await _get_rows(
-                "complaint_group_members",
+        _ensure_complaint_access(role, user, complaint)
+
+        analysis_rows, job_rows, risk_rows, membership_rows = await asyncio.gather(
+            _get_rows(
+                "complaint_ai_analyses",
+                {"complaint_id": f"eq.{complaint_id}", "limit": "1"},
+                client=client,
+            ),
+            _get_rows(
+                "ai_processing_jobs",
+                {"complaint_id": f"eq.{complaint_id}", "limit": "1"},
+                client=client,
+            ),
+            _get_rows(
+                "risk_assessments",
                 {
-                    "complaint_group_id": f"eq.{group['id']}",
-                    "select": "complaint_id,relationship_type,confidence_score,grouping_evidence,created_at",
-                    "limit": "500",
+                    "complaint_id": f"eq.{complaint_id}",
+                    "order": "assessed_at.desc",
+                    "limit": "1",
                 },
+                client=client,
+            ),
+            _get_rows(
+                "complaint_group_members",
+                {"complaint_id": f"eq.{complaint_id}", "limit": "1"},
+                client=client,
+            ),
+        )
+        analysis = analysis_rows[0] if analysis_rows else None
+        job = job_rows[0] if job_rows else None
+        risk = risk_rows[0] if risk_rows else None
+
+        related_group: dict[str, Any] | None = None
+        if membership_rows:
+            membership = membership_rows[0]
+            group_id = membership["complaint_group_id"]
+            group_rows, all_members = await asyncio.gather(
+                _get_rows(
+                    "complaint_groups",
+                    {"id": f"eq.{group_id}", "limit": "1"},
+                    client=client,
+                ),
+                _get_rows(
+                    "complaint_group_members",
+                    {
+                        "complaint_group_id": f"eq.{group_id}",
+                        "select": "complaint_id,relationship_type,confidence_score,grouping_evidence,created_at",
+                        "limit": "500",
+                    },
+                    client=client,
+                ),
             )
-            related_group = _sanitized_group(group, len(all_members))
-            related_group["own_membership"] = {
-                "complaint_id": complaint_id,
-                "relationship_type": membership.get("relationship_type"),
-                "confidence_score": membership.get("confidence_score"),
-                "created_at": membership.get("created_at"),
-                "evidence": membership.get("grouping_evidence") if role != "citizen" else None,
-            }
-            if role in ("authority", "admin"):
-                member_ids = [row["complaint_id"] for row in all_members]
-                complaints = await _get_rows(
-                    "complaints",
-                    {
-                        "id": f"in.({','.join(member_ids)})",
-                        "select": "id,title,category,severity,observation_type,status,road_name,latitude,longitude,created_at",
-                        "limit": "500",
-                    },
-                ) if member_ids else []
-                complaint_map = {row["id"]: row for row in complaints}
-                related_group["grouping_explanation"] = group.get("grouping_explanation")
-                related_group["members"] = [
-                    {
-                        "complaint_id": row["complaint_id"],
-                        "relationship_type": row.get("relationship_type"),
-                        "confidence_score": row.get("confidence_score"),
-                        "grouping_evidence": row.get("grouping_evidence"),
-                        "complaint": complaint_map.get(row["complaint_id"]),
-                    }
-                    for row in all_members
-                ]
-                risk_rows_group = await _get_rows(
-                    "risk_assessments",
-                    {
-                        "complaint_group_id": f"eq.{group['id']}",
-                        "select": "risk_score,risk_level",
-                        "limit": "500",
-                    },
-                )
-                related_group["risk_summary"] = _full_group(group, len(all_members), risk_rows_group)["risk_summary"]
+            if group_rows:
+                group = group_rows[0]
+                related_group = _sanitized_group(group, len(all_members))
+                related_group["own_membership"] = {
+                    "complaint_id": complaint_id,
+                    "relationship_type": membership.get("relationship_type"),
+                    "confidence_score": membership.get("confidence_score"),
+                    "created_at": membership.get("created_at"),
+                    "evidence": membership.get("grouping_evidence") if role != "citizen" else None,
+                }
+                if role in ("authority", "admin"):
+                    member_ids = [row["complaint_id"] for row in all_members]
+                    complaints_coro = (
+                        _get_rows(
+                            "complaints",
+                            {
+                                "id": f"in.({','.join(member_ids)})",
+                                "select": "id,title,category,severity,observation_type,status,road_name,latitude,longitude,created_at",
+                                "limit": "500",
+                            },
+                            client=client,
+                        )
+                        if member_ids
+                        else asyncio.sleep(0, result=[])
+                    )
+                    complaints, risk_rows_group = await asyncio.gather(
+                        complaints_coro,
+                        _get_rows(
+                            "risk_assessments",
+                            {
+                                "complaint_group_id": f"eq.{group['id']}",
+                                "select": "risk_score,risk_level",
+                                "limit": "500",
+                            },
+                            client=client,
+                        ),
+                    )
+                    complaint_map = {row["id"]: row for row in complaints}
+                    related_group["grouping_explanation"] = group.get("grouping_explanation")
+                    related_group["members"] = [
+                        {
+                            "complaint_id": row["complaint_id"],
+                            "relationship_type": row.get("relationship_type"),
+                            "confidence_score": row.get("confidence_score"),
+                            "grouping_evidence": row.get("grouping_evidence"),
+                            "complaint": complaint_map.get(row["complaint_id"]),
+                        }
+                        for row in all_members
+                    ]
+                    related_group["risk_summary"] = _full_group(
+                        group, len(all_members), risk_rows_group
+                    )["risk_summary"]
         else:
             membership = None
-    else:
-        membership = None
 
     effective_status = _effective_status(complaint_id, analysis, job)
     analysis_payload = _analysis_payload(analysis)

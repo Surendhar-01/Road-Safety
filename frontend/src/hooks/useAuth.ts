@@ -28,8 +28,16 @@ async function fetchProfile(): Promise<void> {
         useAuthStore.setState({ profile: response.data.profile, profileError: '' })
       }
       return
-    } catch {
+    } catch (error) {
       // Fall back to direct Supabase profile lookup if the backend is temporarily unreachable.
+      if (error && typeof error === 'object' && 'response' in error) {
+        const response = (error as { response?: { status?: number } }).response
+        if (response?.status === 403) {
+          await supabase.auth.signOut({ scope: 'local' })
+          useAuthStore.setState({ profile: null, profileError: 'This account is suspended. Contact RoadSage support for help.' })
+          return
+        }
+      }
     }
 
     const { data, error } = await supabase

@@ -439,12 +439,14 @@ async def _structured_completion(
     schema: type[BaseModel],
     timeout: float,
     use_json_format: bool = True,
+    max_attempts: int = 3,
 ) -> BaseModel:
     """Call a provider, validate with Pydantic, and allow one repair request."""
     try:
         data = await _chat_completion_json(
             url=url, api_key=api_key, model=model, messages=messages,
             provider=provider, timeout=timeout, use_json_format=use_json_format,
+            max_attempts=max_attempts,
         )
         return schema.model_validate(data)
     except (AIResponseError, ValidationError) as first_error:
@@ -466,6 +468,7 @@ async def _structured_completion(
             data = await _chat_completion_json(
                 url=url, api_key=api_key, model=model, messages=repair_messages,
                 provider=provider, timeout=timeout, use_json_format=use_json_format,
+                max_attempts=max_attempts,
             )
             return schema.model_validate(data)
         except ValidationError as second_error:
@@ -1764,6 +1767,7 @@ async def generate_recommendations(evidence_bundle: dict[str, Any]) -> dict[str,
         provider="groq",
         schema=RecommendationBundle,
         timeout=45.0,
+        max_attempts=5,
     )
     payload = result.model_dump()
     payload["model"] = settings.groq_model

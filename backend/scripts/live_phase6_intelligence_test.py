@@ -39,6 +39,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -230,6 +231,8 @@ class Phase6LiveRunner:
         except Exception as exc:  # noqa: BLE001
             elapsed = time.perf_counter() - started
             detail = str(exc) if isinstance(exc, LiveTestFailure) else f"{type(exc).__name__}: {exc}"
+            if not isinstance(exc, LiveTestFailure):
+                traceback.print_exc()
             self.results.append((name, False, detail))
             print(f"FAIL  {name}: {detail} ({elapsed:.1f}s)", flush=True)
             return False
@@ -259,7 +262,7 @@ class Phase6LiveRunner:
 
     async def sb_get(self, table: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         response = await self.sb_rest("GET", table, params=params)
-        check(response.status_code == 200, f"service GET {table} returned {response.status_code}")
+        check(response.status_code == 200, f"service GET {table} returned {response.status_code}: {response.text[:300]}")
         data = response.json()
         return data if isinstance(data, list) else []
 
@@ -966,6 +969,9 @@ class Phase6LiveRunner:
                 "approved_by": authority_id,
                 "approved_at": now,
                 "started_at": now,
+                "completed_by": None,
+                "completed_at": None,
+                "conclusion": None,
                 "last_action_by": authority_id,
                 "last_action_at": now,
                 "created_at": now,
@@ -982,8 +988,17 @@ class Phase6LiveRunner:
                 "missing_information": [],
                 "investigation_status": "pending_review",
                 "priority": "high",
+                "assigned_authority_id": None,
                 "supporting_evidence": {"items": []},
                 "evidence_request_suggestions": [],
+                "approved_by": None,
+                "approved_at": None,
+                "started_at": None,
+                "completed_by": None,
+                "completed_at": None,
+                "conclusion": None,
+                "last_action_by": None,
+                "last_action_at": None,
                 "created_at": now,
                 "updated_at": now,
             },
@@ -1224,8 +1239,9 @@ class Phase6LiveRunner:
             "admin unresolved high priority delta mismatch",
         )
         inv_status_delta = {
-            name: value - _bd(base_inv.get("by_status") or []).get(name, 0)
-            for name, value in _bd(inv.get("by_status") or []).items()
+            name: _bd(inv.get("by_status") or []).get(name, 0)
+            - _bd(base_inv.get("by_status") or []).get(name, 0)
+            for name in INVESTIGATION_STATUSES
         }
         check(
             inv_status_delta
@@ -1233,8 +1249,9 @@ class Phase6LiveRunner:
             f"admin investigation by_status deltas mismatch: {inv_status_delta}",
         )
         inv_priority_delta = {
-            name: value - _bd(base_inv.get("by_priority") or []).get(name, 0)
-            for name, value in _bd(inv.get("by_priority") or []).items()
+            name: _bd(inv.get("by_priority") or []).get(name, 0)
+            - _bd(base_inv.get("by_priority") or []).get(name, 0)
+            for name in PRIORITIES
         }
         check(
             inv_priority_delta == {"low": 0, "medium": 0, "high": 2, "critical": 1},
@@ -1965,23 +1982,31 @@ class Phase6LiveRunner:
             "hotspot ids do not match map hotspots",
         )
 
-        # Tight radius splits the closer visibility/night pair from the pedestrian pair.
-        tight = await self.api(
+        # Minimum allowed radius still keeps both compatible pairs clustered; requiring 3 samples drops both.
+        minimum_radius = await self.api(
             "GET",
             "/risks/hotspots",
             token=authority_token,
-            params={"location": self.road, "radius_meters": 20},
+            params={"location": self.road, "radius_meters": 100},
             expect=200,
         )
-        tight_data = tight.json()
-        check(tight_data.get("count") == 1, f"radius 20 hotspot count {tight_data.get('count')} != 1")
-        tight_hotspots = tight_data.get("hotspots") or []
+        minimum_radius_data = minimum_radius.json()
+        check(minimum_radius_data.get("count") == 2, f"radius 100 hotspot count {minimum_radius_data.get('count')} != 2")
         check(
-            len(tight_hotspots) == 1
-            and set(tight_hotspots[0].get("risk_discovery_ids") or []) == {self.d["d3"], self.d["d4"]},
-            "radius 20 hotspot should contain only the visibility/night pair",
+            {frozenset(item.get("risk_discovery_ids") or []) for item in (minimum_radius_data.get("hotspots") or [])}
+            == {frozenset({self.d["d1"], self.d["d2"]}), frozenset({self.d["d3"], self.d["d4"]})},
+            "radius 100 hotspot sets mismatch",
         )
-        check(float(tight_hotspots[0].get("preliminary_risk_score")) == 68.6, "radius 20 hotspot score mismatch")
+        strict_samples = await self.api(
+            "GET",
+            "/risks/hotspots",
+            token=authority_token,
+            params={"location": self.road, "min_samples": 3},
+            expect=200,
+        )
+        strict_data = strict_samples.json()
+        check(strict_data.get("count") == 0, f"min_samples 3 hotspot count {strict_data.get('count')} != 0")
+        check(strict_data.get("hotspots") == [], "min_samples 3 hotspot list should be empty")
 
         cat_resp = await self.api(
             "GET",
@@ -2038,7 +2063,8 @@ class Phase6LiveRunner:
         return (
             "2 preliminary hotspots: pedestrian/school {d1,d2} score 86.0 conf 0.825 critical "
             "support 3 with completed conclusion; visibility/night {d3,d4} score 68.6 conf 0.725 "
-            "high; radius 20 splits to 1; unrelated/dismissed excluded; 422/400/403/401 enforced"
+            "high; radius 100 keeps both pairs, min_samples 3 drops both; unrelated/dismissed excluded; "
+            "422/400/403/401 enforced"
         )
 
     async def _recs_for_discovery(self, discovery_id: str) -> list[dict[str, Any]]:
@@ -2308,7 +2334,7 @@ class Phase6LiveRunner:
         )
         for key in ("d1", "d2", "d3", "d4", "d5"):
             group_key, category, investigation_id = discovery_meta[key]
-            for item in by_discovery[key]:
+            for item in by_discovery.get(self.d[key], []):
                 self._validate_rec_item(
                     item,
                     discovery_id=self.d[key],
@@ -2319,7 +2345,7 @@ class Phase6LiveRunner:
                 self.tracked_recommendations.add(str(item["id"]))
             if key == "d1":
                 check(
-                    {str(item["id"]) for item in by_discovery[key]} == self.d1_rec_ids,
+                    {str(item["id"]) for item in by_discovery.get(self.d[key], [])} == self.d1_rec_ids,
                     "batch D1 rows should be the existing skipped rows",
                 )
 
@@ -3040,3 +3066,1641 @@ class Phase6LiveRunner:
             "by_priority/status_counts match live rows; authority monitoring count 3 with actions "
             "completed/rejected/pending_review; health recommendations matches live; privacy intact"
         )
+
+    async def test_analytics(self) -> str:
+        authority_token = self.token("authority")
+        admin_token = self.token("admin")
+        today = _now().date()
+        today_str = today.isoformat()
+        tomorrow_str = (today + timedelta(days=1)).isoformat()
+        month_key = today.strftime("%Y-%m")
+
+        # ---------------- Role boundaries ---------------- #
+        endpoints = (
+            "/analytics/complaints",
+            "/analytics/risks",
+            "/analytics/investigations",
+            "/analytics/recommendations",
+            "/analytics/export?dataset=complaints",
+        )
+        for path in endpoints:
+            anon = await self.api("GET", path)
+            check(anon.status_code == 401, f"GET {path} anon expected 401, got {anon.status_code}")
+            for label in ("citizen-a", "citizen-b", "authority-pending"):
+                resp = await self.api("GET", path, token=self.token(label))
+                check(
+                    resp.status_code == 403,
+                    f"GET {path} as {label} expected 403, got {resp.status_code}",
+                )
+            for label, token in (("authority", authority_token), ("admin", admin_token)):
+                resp = await self.api("GET", path, token=token)
+                check(
+                    resp.status_code == 200,
+                    f"GET {path} as {label} expected 200, got {resp.status_code}",
+                )
+
+        # ---------------- Complaints analytics ---------------- #
+        resp = await self.api("GET", "/analytics/complaints", token=authority_token, expect=200)
+        body = resp.json()
+        check(body.get("dataset") == "complaints", "complaints analytics dataset mismatch")
+        check(
+            body.get("filters")
+            == {
+                "start_date": None,
+                "end_date": None,
+                "location": None,
+                "category": None,
+                "severity": None,
+                "investigation_status": None,
+            },
+            f"complaints analytics filters echo mismatch: {body.get('filters')}",
+        )
+        summary = body.get("summary") or {}
+        check(
+            summary
+            == {"total": 6, "resolved": 3, "under_review": 1, "high_or_critical": 2},
+            f"complaints analytics summary mismatch: {summary}",
+        )
+        check(
+            _bd(body.get("by_category") or [])
+            == {
+                "Unsafe pedestrian crossings": 3,
+                "Missing or damaged road signs": 1,
+                "Poor street lighting": 1,
+                "Blocked footpaths": 1,
+            },
+            f"complaints by_category mismatch: {body.get('by_category')}",
+        )
+        check(
+            _bd(body.get("by_severity") or [])
+            == {"low": 2, "medium": 2, "high": 1, "critical": 1},
+            f"complaints by_severity mismatch: {body.get('by_severity')}",
+        )
+        check(
+            [item.get("name") for item in (body.get("by_severity") or [])]
+            == ["low", "medium", "high", "critical"],
+            "complaints by_severity ordering mismatch",
+        )
+        check(
+            _bd(body.get("by_status") or [])
+            == {"resolved": 3, "under_review": 1, "investigating": 1, "submitted": 1},
+            f"complaints by_status mismatch: {body.get('by_status')}",
+        )
+        check(
+            {item["month"]: item["count"] for item in (body.get("monthly_trends") or [])}
+            == {month_key: 6},
+            f"complaints monthly_trends mismatch: {body.get('monthly_trends')}",
+        )
+        check(bool(_parse_iso(body.get("generated_at"))), "complaints generated_at missing")
+        self._assert_no_secrets(resp.text, "complaints analytics")
+        check(f"Private description {self.run_id}" not in resp.text, "complaints analytics leaks description")
+        for address in self.private_addresses:
+            check(address not in resp.text, "complaints analytics leaks address")
+
+        complaints_filters = [
+            ({"location": self.road}, 4, {"resolved": 2, "under_review": 1, "investigating": 1}),
+            ({"category": "Unsafe pedestrian crossings"}, 3, {"resolved": 1, "under_review": 1, "investigating": 1}),
+            ({"severity": "high"}, 1, {"under_review": 1}),
+            ({"severity": "critical"}, 1, {"submitted": 1}),
+            ({"start_date": today_str, "end_date": today_str}, 6, {"resolved": 3, "under_review": 1, "investigating": 1, "submitted": 1}),
+            ({"start_date": tomorrow_str}, 0, {}),
+            ({"end_date": today_str}, 6, {"resolved": 3, "under_review": 1, "investigating": 1, "submitted": 1}),
+            ({"investigation_status": "completed"}, 1, {"resolved": 1}),
+            ({"investigation_status": "in_progress"}, 2, {"under_review": 1, "investigating": 1}),
+            ({"investigation_status": "pending_review"}, 1, {"resolved": 1}),
+            ({"investigation_status": "awaiting_evidence"}, 0, {}),
+            (
+                {
+                    "location": self.road,
+                    "category": "Unsafe pedestrian crossings",
+                    "severity": "medium",
+                },
+                1,
+                {"investigating": 1},
+            ),
+        ]
+        for params, expected_total, expected_statuses in complaints_filters:
+            filtered = await self.api(
+                "GET", "/analytics/complaints", token=authority_token, params=params, expect=200
+            )
+            fbody = filtered.json()
+            check(
+                (fbody.get("summary") or {}).get("total") == expected_total,
+                f"complaints analytics filter {params} total {(fbody.get('summary') or {}).get('total')} != {expected_total}",
+            )
+            check(
+                _bd(fbody.get("by_status") or []) == expected_statuses,
+                f"complaints analytics filter {params} by_status mismatch: {fbody.get('by_status')}",
+            )
+            if "location" in params:
+                check(
+                    (fbody.get("filters") or {}).get("location") == params["location"],
+                    "complaints analytics filter echo location mismatch",
+                )
+
+        for bad_params in (
+            {"severity": "extreme"},
+            {"category": "Not a real category"},
+            {"investigation_status": "bogus"},
+            {"start_date": "2026-03-01", "end_date": "2026-01-01"},
+            {"start_date": "not-a-date"},
+        ):
+            bad = await self.api(
+                "GET", "/analytics/complaints", token=authority_token, params=bad_params
+            )
+            check(
+                bad.status_code == 400,
+                f"complaints analytics invalid filter {bad_params} returned {bad.status_code}, expected 400",
+            )
+
+        # ---------------- Risks analytics ---------------- #
+        resp = await self.api("GET", "/analytics/risks", token=authority_token, expect=200)
+        body = resp.json()
+        check(body.get("dataset") == "risks", "risks analytics dataset mismatch")
+        check(
+            body.get("summary")
+            == {
+                "total": 5,
+                "high_risk": 2,
+                "critical_risk": 1,
+                "authority_verified": 1,
+                "hotspot_count": 2,
+                "supporting_complaints": 6,
+            },
+            f"risks analytics summary mismatch: {body.get('summary')}",
+        )
+        check(
+            _bd(body.get("by_risk_level") or []) == {"medium": 2, "high": 2, "critical": 1},
+            f"risks by_risk_level mismatch: {body.get('by_risk_level')}",
+        )
+        check(
+            [item.get("name") for item in (body.get("by_risk_level") or [])]
+            == ["medium", "high", "critical"],
+            "risks by_risk_level ordering mismatch",
+        )
+        check(
+            _bd(body.get("by_category") or [])
+            == {
+                "Pedestrian safety risk": 1,
+                "School-zone safety risk": 1,
+                "Poor visibility risk": 1,
+                "Night-time safety risk": 1,
+                "Road infrastructure risk": 1,
+            },
+            f"risks by_category mismatch: {body.get('by_category')}",
+        )
+        check(
+            _bd(body.get("by_status") or [])
+            == {"pending_review": 3, "authority_verified": 1, "under_investigation": 1},
+            f"risks by_status mismatch: {body.get('by_status')}",
+        )
+        over_time = {item["month"]: item for item in (body.get("over_time") or [])}
+        check(over_time.get(month_key, {}).get("count") == 5, f"risks over_time mismatch: {body.get('over_time')}")
+        check(
+            abs(float(over_time[month_key].get("avg_score") or 0) - 70.2) < 0.01,
+            f"risks over_time avg_score mismatch: {over_time[month_key]}",
+        )
+        distribution = body.get("hotspot_distribution") or []
+        check(len(distribution) == 2, f"risks hotspot_distribution len {len(distribution)} != 2")
+        check(sorted(int(item.get("value") or 0) for item in distribution) == [2, 2], "risks hotspot distribution values mismatch")
+        for item in distribution:
+            for field in (
+                "name",
+                "value",
+                "hotspot_id",
+                "preliminary_risk_level",
+                "preliminary_risk_score",
+                "dominant_categories",
+                "latitude",
+                "longitude",
+            ):
+                check(field in item, f"hotspot distribution item missing {field}")
+            check(item.get("preliminary_risk_level") in PRIORITIES, "hotspot distribution level invalid")
+            check(bool(item.get("dominant_categories")), "hotspot distribution dominant_categories empty")
+        check(body.get("hotspots_preliminary") is True, "risks analytics hotspots_preliminary missing")
+        check(
+            "not officially confirmed" in str(body.get("hotspot_disclaimer", "")),
+            "risks analytics hotspot disclaimer missing",
+        )
+        self._assert_no_secrets(resp.text, "risks analytics")
+        check(f"Private description {self.run_id}" not in resp.text, "risks analytics leaks description")
+        for address in self.private_addresses:
+            check(address not in resp.text, "risks analytics leaks address")
+
+        risks_filters = [
+            ({"location": self.road}, 4, 2, 5),
+            ({"category": "Pedestrian safety risk"}, 1, 0, 2),
+            ({"severity": "high"}, 2, 0, 3),
+            ({"severity": "critical"}, 1, 0, 1),
+            ({"investigation_status": "completed"}, 1, 0, 1),
+            ({"investigation_status": "in_progress"}, 1, 0, 2),
+            ({"investigation_status": "pending_review"}, 1, 0, 1),
+            ({"location": self.far_road}, 1, 0, 1),
+            ({"start_date": tomorrow_str}, 0, 0, 0),
+        ]
+        for params, expected_total, expected_hotspots, expected_supporting in risks_filters:
+            filtered = await self.api(
+                "GET", "/analytics/risks", token=authority_token, params=params, expect=200
+            )
+            fsum = filtered.json().get("summary") or {}
+            check(
+                fsum.get("total") == expected_total,
+                f"risks analytics filter {params} total {fsum.get('total')} != {expected_total}",
+            )
+            check(
+                fsum.get("hotspot_count") == expected_hotspots,
+                f"risks analytics filter {params} hotspot_count {fsum.get('hotspot_count')} != {expected_hotspots}",
+            )
+            check(
+                fsum.get("supporting_complaints") == expected_supporting,
+                f"risks analytics filter {params} supporting_complaints {fsum.get('supporting_complaints')} != {expected_supporting}",
+            )
+        for bad_params in (
+            {"severity": "extreme"},
+            {"category": "Not a real category"},
+            {"investigation_status": "bogus"},
+            {"start_date": "2026-03-01", "end_date": "2026-01-01"},
+        ):
+            bad = await self.api("GET", "/analytics/risks", token=authority_token, params=bad_params)
+            check(
+                bad.status_code == 400,
+                f"risks analytics invalid filter {bad_params} returned {bad.status_code}, expected 400",
+            )
+
+        # ---------------- Investigations analytics ---------------- #
+        resp = await self.api("GET", "/analytics/investigations", token=authority_token, expect=200)
+        body = resp.json()
+        check(body.get("dataset") == "investigations", "investigations analytics dataset mismatch")
+        check(
+            body.get("summary")
+            == {
+                "total": 3,
+                "pending_review": 1,
+                "active": 1,
+                "completed": 1,
+                "rejected": 0,
+                "completed_with_conclusion": 1,
+            },
+            f"investigations analytics summary mismatch: {body.get('summary')}",
+        )
+        check(
+            _bd(body.get("by_status") or [])
+            == {"pending_review": 1, "in_progress": 1, "completed": 1},
+            f"investigations by_status mismatch: {body.get('by_status')}",
+        )
+        check(
+            [item.get("name") for item in (body.get("by_status") or [])]
+            == ["pending_review", "in_progress", "completed"],
+            "investigations by_status ordering mismatch",
+        )
+        check(
+            _bd(body.get("by_priority") or []) == {"high": 2, "critical": 1},
+            f"investigations by_priority mismatch: {body.get('by_priority')}",
+        )
+        check(
+            _bd(body.get("by_category") or [])
+            == {
+                "School-zone safety risk": 1,
+                "Pedestrian safety risk": 1,
+                "Night-time safety risk": 1,
+            },
+            f"investigations by_category mismatch: {body.get('by_category')}",
+        )
+        inv_over_time = {item["month"]: item["count"] for item in (body.get("over_time") or [])}
+        check(inv_over_time.get(month_key) == 3, f"investigations over_time mismatch: {body.get('over_time')}")
+        self._assert_no_secrets(resp.text, "investigations analytics")
+        check(f"Private description {self.run_id}" not in resp.text, "investigations analytics leaks description")
+
+        inv_filters = [
+            ({"location": self.road}, 3),
+            ({"location": self.far_road}, 0),
+            ({"investigation_status": "completed"}, 1),
+            ({"investigation_status": "pending_review"}, 1),
+            ({"investigation_status": "in_progress"}, 1),
+            ({"severity": "critical"}, 1),
+            ({"severity": "high"}, 2),
+            ({"category": "Pedestrian safety risk"}, 1),
+            ({"category": "Night-time safety risk"}, 1),
+            ({"category": "Road infrastructure risk"}, 0),
+            ({"start_date": tomorrow_str}, 0),
+            ({"location": self.road, "severity": "high"}, 2),
+        ]
+        for params, expected_total in inv_filters:
+            filtered = await self.api(
+                "GET", "/analytics/investigations", token=authority_token, params=params, expect=200
+            )
+            check(
+                (filtered.json().get("summary") or {}).get("total") == expected_total,
+                f"investigations analytics filter {params} total mismatch",
+            )
+        for bad_params in (
+            {"severity": "extreme"},
+            {"category": "Not a real category"},
+            {"investigation_status": "bogus"},
+            {"start_date": "not-a-date"},
+        ):
+            bad = await self.api(
+                "GET", "/analytics/investigations", token=authority_token, params=bad_params
+            )
+            check(
+                bad.status_code == 400,
+                f"investigations analytics invalid filter {bad_params} returned {bad.status_code}, expected 400",
+            )
+
+        # ---------------- Recommendations analytics ---------------- #
+        live_recs = await self.sb_get("recommendations", {"select": "*"})
+        live_discs = await self.sb_get("risk_discoveries", {"select": "*"})
+        live_invs = await self.sb_get("investigations", {"select": "*"})
+        disc_by_id = {str(row["id"]): row for row in live_discs if row.get("id")}
+        inv_by_id = {str(row["id"]): row for row in live_invs if row.get("id")}
+        inv_by_disc: dict[str, dict[str, Any]] = {}
+        for row in live_invs:
+            if row.get("risk_discovery_id"):
+                inv_by_disc[str(row["risk_discovery_id"])] = row
+        expected_total = len(live_recs)
+        status_counts = {status: 0 for status in RECOMMENDATION_STATUSES}
+        priority_counts = {priority: 0 for priority in PRIORITIES}
+        category_counts: dict[str, int] = {}
+        for row in live_recs:
+            status_counts[str(row.get("recommendation_status") or "pending_review")] += 1
+            priority_counts[str(row.get("suggested_priority") or "medium")] += 1
+            cat = (
+                row.get("risk_category")
+                or (disc_by_id.get(str(row.get("risk_discovery_id"))) or {}).get("risk_category")
+                or "unknown"
+            )
+            category_counts[str(cat)] = category_counts.get(str(cat), 0) + 1
+
+        def rec_inv_status(row: dict[str, Any]) -> str | None:
+            inv = inv_by_id.get(str(row.get("investigation_id"))) or inv_by_disc.get(
+                str(row.get("risk_discovery_id"))
+            ) or {}
+            return inv.get("investigation_status")
+
+        def rec_matches_location(row: dict[str, Any], term: str) -> bool:
+            disc = disc_by_id.get(str(row.get("risk_discovery_id"))) or {}
+            needle = term.casefold()
+            for value in (
+                disc.get("title"),
+                disc.get("location_label"),
+                row.get("recommendation_title"),
+                row.get("recommendation_description"),
+            ):
+                if value is not None and needle in str(value).casefold():
+                    return True
+            return False
+
+        resp = await self.api("GET", "/analytics/recommendations", token=authority_token, expect=200)
+        body = resp.json()
+        check(body.get("dataset") == "recommendations", "recommendations analytics dataset mismatch")
+        check(
+            body.get("summary")
+            == {
+                "total": expected_total,
+                "pending_review": status_counts["pending_review"],
+                "approved": status_counts["approved"],
+                "rejected": status_counts["rejected"],
+                "in_progress": status_counts["in_progress"],
+                "completed": status_counts["completed"],
+            },
+            f"recommendations analytics summary mismatch: {body.get('summary')}",
+        )
+        check(
+            _bd(body.get("by_status") or [])
+            == {status: count for status, count in status_counts.items() if count > 0},
+            f"recommendations analytics by_status mismatch: {body.get('by_status')}",
+        )
+        check(
+            [item.get("name") for item in (body.get("by_status") or [])]
+            == [status for status in RECOMMENDATION_STATUSES if status_counts[status] > 0],
+            "recommendations analytics by_status ordering mismatch",
+        )
+        check(
+            _bd(body.get("by_priority") or [])
+            == {priority: count for priority, count in priority_counts.items() if count > 0},
+            f"recommendations analytics by_priority mismatch: {body.get('by_priority')}",
+        )
+        check(
+            _bd(body.get("by_category") or []) == category_counts,
+            f"recommendations analytics by_category mismatch: {body.get('by_category')} != {category_counts}",
+        )
+        rec_over_time = {item["month"]: item["count"] for item in (body.get("over_time") or [])}
+        check(
+            rec_over_time.get(month_key) == expected_total,
+            f"recommendations analytics over_time mismatch: {body.get('over_time')}",
+        )
+        check(
+            status_counts["completed"] == 1
+            and status_counts["rejected"] == 1
+            and status_counts["in_progress"] == 0
+            and status_counts["approved"] == 0,
+            f"unexpected recommendation status counts after review: {status_counts}",
+        )
+        self._assert_no_secrets(resp.text, "recommendations analytics")
+        check(f"Private description {self.run_id}" not in resp.text, "recommendations analytics leaks description")
+
+        rec_filter_expectations = [
+            (
+                {"severity": "low"},
+                {
+                    str(row["id"])
+                    for row in live_recs
+                    if str(row.get("suggested_priority") or "medium") == "low"
+                },
+            ),
+            (
+                {"severity": "high"},
+                {
+                    str(row["id"])
+                    for row in live_recs
+                    if str(row.get("suggested_priority") or "medium") == "high"
+                },
+            ),
+            (
+                {"category": "Pedestrian safety risk"},
+                {
+                    str(row["id"])
+                    for row in live_recs
+                    if (
+                        row.get("risk_category")
+                        or (disc_by_id.get(str(row.get("risk_discovery_id"))) or {}).get("risk_category")
+                    )
+                    == "Pedestrian safety risk"
+                },
+            ),
+            (
+                {"investigation_status": "completed"},
+                {str(row["id"]) for row in live_recs if rec_inv_status(row) == "completed"},
+            ),
+            (
+                {"investigation_status": "in_progress"},
+                {str(row["id"]) for row in live_recs if rec_inv_status(row) == "in_progress"},
+            ),
+            (
+                {"investigation_status": "pending_review"},
+                {str(row["id"]) for row in live_recs if rec_inv_status(row) == "pending_review"},
+            ),
+            (
+                {"location": self.far_road},
+                {str(row["id"]) for row in live_recs if rec_matches_location(row, self.far_road)},
+            ),
+            (
+                {"location": self.road},
+                {str(row["id"]) for row in live_recs if rec_matches_location(row, self.road)},
+            ),
+            (
+                {"start_date": today_str, "end_date": today_str},
+                {str(row["id"]) for row in live_recs},
+            ),
+            ({"start_date": tomorrow_str}, set()),
+        ]
+        for params, expected_ids in rec_filter_expectations:
+            filtered = await self.api(
+                "GET", "/analytics/recommendations", token=authority_token, params=params, expect=200
+            )
+            fbody = filtered.json()
+            fsum = fbody.get("summary") or {}
+            check(
+                fsum.get("total") == len(expected_ids),
+                f"recommendations analytics filter {params} total {fsum.get('total')} != {len(expected_ids)}",
+            )
+            # The summary does not list ids, so verify the same predicate via the CSV export row ids.
+            export = await self.api(
+                "GET",
+                "/analytics/export",
+                token=authority_token,
+                params={"dataset": "recommendations", **params},
+                expect=200,
+            )
+            parsed = list(csv.reader(io.StringIO(export.text)))
+            ids = {row[0] for row in parsed[1:] if row}
+            check(
+                ids == expected_ids,
+                f"recommendations analytics filter {params} ids mismatch ({len(ids)} != {len(expected_ids)})",
+            )
+        low_ids = {
+            str(row["id"])
+            for row in live_recs
+            if str(row.get("suggested_priority") or "medium") == "low"
+        }
+        check(self.r_a in low_ids, "r_a should be low priority after edit")
+        completed_ids = {str(row["id"]) for row in live_recs if rec_inv_status(row) == "completed"}
+        check(self.r_rej in completed_ids, "r_rej should map to the completed investigation")
+        in_progress_ids = {str(row["id"]) for row in live_recs if rec_inv_status(row) == "in_progress"}
+        check(self.r_a in in_progress_ids, "r_a should map to the in-progress investigation")
+        pending_inv_ids = {str(row["id"]) for row in live_recs if rec_inv_status(row) == "pending_review"}
+        check(self.r_inv in pending_inv_ids, "r_inv should map to the pending-review investigation")
+        far_ids = {str(row["id"]) for row in live_recs if rec_matches_location(row, self.far_road)}
+        check(bool(far_ids) and all(str(row.get("risk_discovery_id")) == self.d["d5"] for row in live_recs if str(row["id"]) in far_ids), "far road recommendation filter should only match d5")
+
+        for bad_params in (
+            {"severity": "extreme"},
+            {"category": "Not a real category"},
+            {"investigation_status": "bogus"},
+            {"start_date": "2026-03-01", "end_date": "2026-01-01"},
+        ):
+            bad = await self.api(
+                "GET", "/analytics/recommendations", token=authority_token, params=bad_params
+            )
+            check(
+                bad.status_code == 400,
+                f"recommendations analytics invalid filter {bad_params} returned {bad.status_code}, expected 400",
+            )
+
+        return (
+            f"analytics role boundaries 401/403/200; complaints 6/3 resolved/2 high-critical with "
+            "category/severity/date/investigation filters; risks 5 active/2 hotspots/6 support with "
+            "filters; investigations 3 with status/priority/category filters; recommendations "
+            f"{expected_total} live rows with status {status_counts} and dynamic filter verification; "
+            "invalid filters 400; no private fields or secrets"
+        )
+
+    async def test_csv_exports(self) -> str:
+        authority_token = self.token("authority")
+        admin_token = self.token("admin")
+        today = _now().date()
+        tomorrow_str = (today + timedelta(days=1)).isoformat()
+        expected_headers = {
+            "complaints": [
+                "id", "title", "category", "severity", "status", "road_name",
+                "latitude", "longitude", "created_at", "updated_at",
+            ],
+            "risks": [
+                "id", "title", "risk_category", "risk_level", "risk_score", "confidence",
+                "discovery_status", "location_label", "latitude", "longitude",
+                "supporting_complaint_count", "investigation_status", "created_at", "updated_at",
+            ],
+            "investigations": [
+                "id", "title", "investigation_status", "priority", "risk_discovery_id",
+                "assigned_authority_id", "has_conclusion", "conclusion",
+                "created_at", "updated_at", "completed_at",
+            ],
+            "recommendations": [
+                "id", "recommendation_title", "recommendation_description",
+                "expected_safety_benefit", "suggested_priority", "confidence",
+                "recommendation_status", "risk_category", "risk_discovery_id",
+                "supporting_evidence", "limitations", "review_comments",
+                "reviewed_by", "reviewed_at", "modified_by", "modified_at",
+                "model", "analyzed_at", "created_at", "updated_at",
+            ],
+            "hotspots": [
+                "id", "title", "geographic_area", "latitude", "longitude",
+                "risk_discovery_count", "supporting_complaint_count",
+                "dominant_categories", "preliminary_risk_level",
+                "preliminary_risk_score", "explanation", "disclaimer",
+            ],
+        }
+
+        async def fetch(
+            dataset: str,
+            *,
+            token: str | None = authority_token,
+            params: dict[str, Any] | None = None,
+            expect: int = 200,
+        ) -> httpx.Response:
+            merged: dict[str, Any] = {"dataset": dataset}
+            if params:
+                merged.update(params)
+            return await self.api("GET", "/analytics/export", token=token, params=merged, expect=expect)
+
+        def parse(response: httpx.Response, dataset: str) -> tuple[list[str], list[list[str]]]:
+            content_type = str(response.headers.get("content-type") or "").lower()
+            check(
+                content_type == "text/csv; charset=utf-8",
+                f"{dataset} export content-type mismatch: {content_type}",
+            )
+            check(
+                response.headers.get("content-disposition")
+                == f'attachment; filename="roadsage-{dataset}-export.csv"',
+                f"{dataset} export content-disposition mismatch: {response.headers.get('content-disposition')}",
+            )
+            check(response.headers.get("cache-control") == "no-store", f"{dataset} export cache-control mismatch")
+            check(
+                response.headers.get("x-content-type-options") == "nosniff",
+                f"{dataset} export nosniff header missing",
+            )
+            rows = list(csv.reader(io.StringIO(response.text)))
+            check(rows, f"{dataset} export returned no CSV rows")
+            check(rows[0] == expected_headers[dataset], f"{dataset} export headers mismatch: {rows[0]}")
+            for index, row in enumerate(rows[1:], start=2):
+                check(
+                    len(row) == len(expected_headers[dataset]),
+                    f"{dataset} export row {index} has {len(row)} cells, expected {len(expected_headers[dataset])}",
+                )
+            return rows[0], rows[1:]
+
+        # ---------------- Role boundaries ---------------- #
+        anon = await fetch("complaints", token=None, expect=401)
+        check(anon.status_code == 401, "export anon expected 401")
+        for label in ("citizen-a", "citizen-b", "authority-pending"):
+            resp = await fetch("complaints", token=self.token(label), expect=403)
+            check(resp.status_code == 403, f"export as {label} expected 403, got {resp.status_code}")
+        admin_export = await fetch("complaints", token=admin_token)
+        check(admin_export.status_code == 200, "admin complaints export expected 200")
+        _, admin_rows = parse(admin_export, "complaints")
+        check(len(admin_rows) == 6, "admin complaints export row count mismatch")
+
+        # ---------------- Complaints export ---------------- #
+        complaints_resp = await fetch("complaints")
+        _, complaint_rows = parse(complaints_resp, "complaints")
+        check(len(complaint_rows) == 6, f"complaints export rows {len(complaint_rows)} != 6")
+        header = expected_headers["complaints"]
+        complaints_by_id = {row[0]: dict(zip(header, row)) for row in complaint_rows}
+        check(set(complaints_by_id) == set(self.c.values()), "complaints export ids mismatch")
+        for forbidden in ("user_id", "description", "address"):
+            check(forbidden not in header, f"complaints export header includes forbidden {forbidden}")
+        text = complaints_resp.text
+        self._assert_no_secrets(text, "complaints export")
+        check(f"Private description {self.run_id}" not in text, "complaints export leaks description")
+        for address in self.private_addresses:
+            check(address not in text, "complaints export leaks address")
+        for label in ("citizen-a", "citizen-b"):
+            check(self.users[label]["email"] not in text, "complaints export leaks citizen email")
+            check(self.users[label]["id"] not in text, "complaints export leaks citizen user id")
+        row_a = complaints_by_id[self.c["a"]]
+        check(row_a["category"] == "Unsafe pedestrian crossings", "complaints export row a category mismatch")
+        check(row_a["severity"] == "high", "complaints export row a severity mismatch")
+        check(row_a["status"] == "under_review", "complaints export row a status mismatch")
+        check(row_a["road_name"] == self.road, "complaints export row a road_name mismatch")
+        check(abs(float(row_a["latitude"]) - self.base_lat) < 1e-6, "complaints export row a latitude mismatch")
+        check(abs(float(row_a["longitude"]) - self.base_lon) < 1e-6, "complaints export row a longitude mismatch")
+
+        injection = await fetch("complaints", params={"location": self.sign_road})
+        _, injection_rows = parse(injection, "complaints")
+        check(len(injection_rows) == 1, "injection complaints export should have 1 row")
+        injection_row = dict(zip(header, injection_rows[0]))
+        expected_title = f"'=SUM(1,1) Missing sign {self.run_id}"
+        check(
+            injection_row["title"] == expected_title,
+            f"CSV injection title not neutralized: {injection_row['title']!r}",
+        )
+        check("'=SUM(1,1)" in injection.text, "CSV injection prefix missing from raw export")
+
+        for params, expected_count, expected_ids in (
+            ({"location": self.road}, 4, {self.c["a"], self.c["b"], self.c["c"], self.c["e"]}),
+            ({"severity": "high"}, 1, {self.c["a"]}),
+            ({"investigation_status": "completed"}, 1, {self.c["c"]}),
+            ({"investigation_status": "in_progress"}, 2, {self.c["a"], self.c["b"]}),
+            ({"start_date": tomorrow_str}, 0, set()),
+        ):
+            resp = await fetch("complaints", params=params)
+            _, rows = parse(resp, "complaints")
+            check(len(rows) == expected_count, f"complaints export filter {params} count {len(rows)} != {expected_count}")
+            check({row[0] for row in rows} == expected_ids, f"complaints export filter {params} ids mismatch")
+
+        # ---------------- Risks export ---------------- #
+        risks_resp = await fetch("risks")
+        _, risk_rows = parse(risks_resp, "risks")
+        check(len(risk_rows) == 5, f"risks export rows {len(risk_rows)} != 5")
+        risk_header = expected_headers["risks"]
+        risks_by_id = {row[0]: dict(zip(risk_header, row)) for row in risk_rows}
+        check(set(risks_by_id) == {self.d[key] for key in ("d1", "d2", "d3", "d4", "d5")}, "risks export ids mismatch")
+        check(self.d["d6"] not in risks_resp.text, "risks export includes dismissed discovery")
+        self._assert_no_secrets(risks_resp.text, "risks export")
+        check(f"Private description {self.run_id}" not in risks_resp.text, "risks export leaks description")
+        for address in self.private_addresses:
+            check(address not in risks_resp.text, "risks export leaks address")
+        check(risks_by_id[self.d["d1"]]["supporting_complaint_count"] == "2", "risks export d1 support count mismatch")
+        check(risks_by_id[self.d["d1"]]["risk_level"] == "high", "risks export d1 risk level mismatch")
+        check(risks_by_id[self.d["d2"]]["investigation_status"] == "completed", "risks export d2 investigation status mismatch")
+        check(risks_by_id[self.d["d3"]]["investigation_status"] == "", "risks export d3 investigation status should be empty")
+        check(risks_by_id[self.d["d5"]]["location_label"] == self.far_road, "risks export d5 location label mismatch")
+        for params, expected_ids in (
+            ({"category": "Pedestrian safety risk"}, {self.d["d1"]}),
+            ({"severity": "critical"}, {self.d["d2"]}),
+            ({"investigation_status": "completed"}, {self.d["d2"]}),
+            ({"location": self.road}, {self.d["d1"], self.d["d2"], self.d["d3"], self.d["d4"]}),
+        ):
+            resp = await fetch("risks", params=params)
+            _, rows = parse(resp, "risks")
+            check({row[0] for row in rows} == expected_ids, f"risks export filter {params} ids mismatch")
+
+        # ---------------- Investigations export ---------------- #
+        inv_resp = await fetch("investigations")
+        _, inv_rows = parse(inv_resp, "investigations")
+        check(len(inv_rows) == 3, f"investigations export rows {len(inv_rows)} != 3")
+        inv_header = expected_headers["investigations"]
+        inv_by_id = {row[0]: dict(zip(inv_header, row)) for row in inv_rows}
+        check(set(inv_by_id) == set(self.i.values()), "investigations export ids mismatch")
+        self._assert_no_secrets(inv_resp.text, "investigations export")
+        check(f"Private description {self.run_id}" not in inv_resp.text, "investigations export leaks description")
+        for address in self.private_addresses:
+            check(address not in inv_resp.text, "investigations export leaks address")
+        check(inv_by_id[self.i["i1"]]["has_conclusion"] == "True", "investigations export i1 has_conclusion mismatch")
+        check(inv_by_id[self.i["i1"]]["conclusion"] == self.conclusion, "investigations export i1 conclusion mismatch")
+        check(inv_by_id[self.i["i1"]]["investigation_status"] == "completed", "investigations export i1 status mismatch")
+        check(inv_by_id[self.i["i1"]]["priority"] == "critical", "investigations export i1 priority mismatch")
+        check(inv_by_id[self.i["i2"]]["has_conclusion"] == "False", "investigations export i2 has_conclusion mismatch")
+        check(inv_by_id[self.i["i2"]]["conclusion"] == "", "investigations export i2 conclusion should be empty")
+        for params, expected_ids in (
+            ({"severity": "critical"}, {self.i["i1"]}),
+            ({"category": "Pedestrian safety risk"}, {self.i["i2"]}),
+            ({"investigation_status": "completed"}, {self.i["i1"]}),
+            ({"location": self.road}, set(self.i.values())),
+            ({"location": self.far_road}, set()),
+        ):
+            resp = await fetch("investigations", params=params)
+            _, rows = parse(resp, "investigations")
+            check({row[0] for row in rows} == expected_ids, f"investigations export filter {params} ids mismatch")
+
+        # ---------------- Recommendations export ---------------- #
+        live_recs = await self.sb_get("recommendations", {"select": "*"})
+        live_invs = await self.sb_get("investigations", {"select": "*"})
+        inv_by_id = {str(row["id"]): row for row in live_invs if row.get("id")}
+        inv_by_disc = {
+            str(row["risk_discovery_id"]): row
+            for row in live_invs
+            if row.get("risk_discovery_id")
+        }
+        live_rec_by_id = {str(row["id"]): row for row in live_recs}
+        rec_resp = await fetch("recommendations")
+        _, rec_rows = parse(rec_resp, "recommendations")
+        check(len(rec_rows) == len(live_recs), f"recommendations export rows {len(rec_rows)} != {len(live_recs)}")
+        rec_header = expected_headers["recommendations"]
+        recs_by_id = {row[0]: dict(zip(rec_header, row)) for row in rec_rows}
+        check(set(recs_by_id) == set(live_rec_by_id), "recommendations export ids mismatch live rows")
+        self._assert_no_secrets(rec_resp.text, "recommendations export")
+        # Recommendation descriptions are AI-authored authority-only text and may quote complaint wording.
+        for address in self.private_addresses:
+            check(address not in rec_resp.text, "recommendations export leaks address")
+        authority_id = self.users["authority"]["id"]
+        row_r_a = recs_by_id[self.r_a]
+        check(row_r_a["recommendation_title"] == f"Updated title {self.run_id}", "recommendations export r_a title mismatch")
+        check(row_r_a["suggested_priority"] == "low", "recommendations export r_a priority mismatch")
+        check(row_r_a["recommendation_status"] == "completed", "recommendations export r_a status mismatch")
+        check(row_r_a["review_comments"] == self.edit_comment, "recommendations export r_a comment mismatch")
+        check(row_r_a["reviewed_by"] == authority_id, "recommendations export r_a reviewed_by mismatch")
+        check(row_r_a["modified_by"] == authority_id, "recommendations export r_a modified_by mismatch")
+        check(bool(row_r_a["supporting_evidence"]), "recommendations export r_a evidence empty")
+        check(bool(row_r_a["limitations"]), "recommendations export r_a limitations empty")
+        row_rej = recs_by_id[self.r_rej]
+        check(row_rej["recommendation_status"] == "rejected", "recommendations export r_rej status mismatch")
+        check(row_rej["review_comments"] == self.reject_comment, "recommendations export r_rej comment mismatch")
+        check(row_rej["reviewed_by"] == authority_id, "recommendations export r_rej reviewed_by mismatch")
+        row_pending = recs_by_id[self.r_pending]
+        check(row_pending["recommendation_title"] == f"Edited pending title {self.run_id}", "recommendations export r_pending title mismatch")
+        check(row_pending["recommendation_status"] == "pending_review", "recommendations export r_pending status mismatch")
+        check(row_pending["suggested_priority"] == "high", "recommendations export r_pending priority mismatch")
+        check(row_pending["reviewed_by"] == "", "recommendations export r_pending reviewed_by should be empty")
+        check(row_pending["modified_by"] == authority_id, "recommendations export r_pending modified_by mismatch")
+        check(f"Limitation one {self.run_id}" in row_pending["limitations"], "recommendations export r_pending limitations mismatch")
+        check("Requires site verification" in row_pending["limitations"], "recommendations export r_pending second limitation missing")
+        row_inv = recs_by_id[self.r_inv]
+        check(row_inv["recommendation_status"] == "pending_review", "recommendations export r_inv status mismatch")
+        check(row_inv["review_comments"] == "", "recommendations export r_inv comments should be empty")
+        check(row_inv["reviewed_by"] == "" and row_inv["modified_by"] == "", "recommendations export r_inv reviewer/modifier should be empty")
+        for row in rec_rows:
+            record = dict(zip(rec_header, row))
+            check(bool(record["supporting_evidence"]), f"recommendations export {record['id'][:8]} evidence empty")
+            check(bool(record["limitations"]), f"recommendations export {record['id'][:8]} limitations empty")
+
+        expected_high_ids = {
+            rid for rid, row in live_rec_by_id.items()
+            if str(row.get("suggested_priority") or "medium") == "high"
+        }
+        check(self.r_pending in expected_high_ids, "r_pending should be high priority")
+        expected_d1_ids = {
+            rid for rid, row in live_rec_by_id.items()
+            if row.get("risk_category") == "Pedestrian safety risk"
+        }
+        check(expected_d1_ids == self.d1_rec_ids, "pedestrian category recommendation ids mismatch d1 set")
+        expected_completed_ids = {
+            rid for rid, row in live_rec_by_id.items()
+            if (
+                inv_by_id.get(str(row.get("investigation_id")))
+                or inv_by_disc.get(str(row.get("risk_discovery_id")))
+                or {}
+            ).get("investigation_status") == "completed"
+        }
+        check(self.r_rej in expected_completed_ids, "r_rej should map to completed investigation")
+        for params, expected_ids in (
+            ({"severity": "high"}, expected_high_ids),
+            ({"category": "Pedestrian safety risk"}, expected_d1_ids),
+            ({"investigation_status": "completed"}, expected_completed_ids),
+            ({"start_date": tomorrow_str}, set()),
+        ):
+            resp = await fetch("recommendations", params=params)
+            _, rows = parse(resp, "recommendations")
+            check({row[0] for row in rows} == expected_ids, f"recommendations export filter {params} ids mismatch")
+
+        # ---------------- Hotspots export ---------------- #
+        hotspots_resp = await fetch("hotspots")
+        _, hotspot_rows = parse(hotspots_resp, "hotspots")
+        check(len(hotspot_rows) == 2, f"hotspots export rows {len(hotspot_rows)} != 2")
+        hotspot_header = expected_headers["hotspots"]
+        hotspot_dicts = [dict(zip(hotspot_header, row)) for row in hotspot_rows]
+        self._assert_no_secrets(hotspots_resp.text, "hotspots export")
+        check(f"Private description {self.run_id}" not in hotspots_resp.text, "hotspots export leaks description")
+        for address in self.private_addresses:
+            check(address not in hotspots_resp.text, "hotspots export leaks address")
+        for record in hotspot_dicts:
+            check("not officially confirmed" in record["disclaimer"].lower(), "hotspots export disclaimer mismatch")
+            check(record["preliminary_risk_level"] in PRIORITIES, "hotspots export preliminary risk level invalid")
+            check(bool(record["dominant_categories"]), "hotspots export dominant_categories empty")
+        check(
+            sum(int(record["risk_discovery_count"]) for record in hotspot_dicts) == 4,
+            "hotspots export risk_discovery_count sum mismatch",
+        )
+        check(
+            sum(int(record["supporting_complaint_count"]) for record in hotspot_dicts) == 5,
+            "hotspots export supporting_complaint_count sum mismatch",
+        )
+        live_hotspots = await self.api(
+            "GET",
+            "/risks/hotspots",
+            token=authority_token,
+            params={"location": self.road},
+            expect=200,
+        )
+        expected_hotspot_ids = {str(item["id"]) for item in (live_hotspots.json().get("hotspots") or [])}
+        check(
+            {record["id"] for record in hotspot_dicts} == expected_hotspot_ids,
+            "hotspots export ids do not match live hotspots endpoint",
+        )
+        for params, expected_count in (
+            ({"location": self.road}, 2),
+            ({"location": self.far_road}, 0),
+            ({"category": "Pedestrian safety risk"}, 0),
+            ({"category": "School-zone safety risk"}, 0),
+        ):
+            resp = await fetch("hotspots", params=params)
+            _, rows = parse(resp, "hotspots")
+            check(len(rows) == expected_count, f"hotspots export filter {params} count {len(rows)} != {expected_count}")
+
+        # ---------------- Invalid requests ---------------- #
+        for dataset in ("users", "bogus"):
+            bad = await fetch(dataset, expect=400)
+            check(bad.status_code == 400, f"invalid export dataset {dataset} expected 400")
+        for params in (
+            {"severity": "extreme"},
+            {"category": "Not a real category"},
+            {"investigation_status": "bogus"},
+            {"start_date": "2026-03-01", "end_date": "2026-01-01"},
+        ):
+            bad = await fetch("complaints", params=params, expect=400)
+            check(bad.status_code == 400, f"invalid export filter {params} expected 400")
+
+        return (
+            "all 5 CSV datasets verified: exact headers/filenames/content-type/no-store/nosniff, "
+            "row counts and filters match live data, complaint export omits private fields, "
+            "formula-leading title neutralized with apostrophe, hotspots match live endpoint, "
+            "role boundaries 401/403 and admin export allowed, invalid dataset/filters 400"
+        )
+
+    async def test_rls_and_citizen_privacy(self) -> str:
+        ca = self.token("citizen-a")
+        cb = self.token("citizen-b")
+        auth = self.token("authority")
+        pending = self.token("authority-pending")
+        admin = self.token("admin")
+        citizen_a_id = self.users["citizen-a"]["id"]
+        citizen_b_id = self.users["citizen-b"]["id"]
+        citizen_a_email = self.users["citizen-a"]["email"]
+        citizen_b_email = self.users["citizen-b"]["email"]
+
+        live_recs = await self.sb_get("recommendations", {"select": "id"})
+        live_rec_ids = {str(row["id"]) for row in live_recs}
+        live_notifications = await self.sb_get("notifications", {"select": "id,user_id"})
+        check(
+            {str(row["id"]) for row in live_notifications} == {self.n1},
+            f"unexpected notifications in live DB: {len(live_notifications)}",
+        )
+        notification_ids_by_user: dict[str, set[str]] = {}
+        for row in live_notifications:
+            notification_ids_by_user.setdefault(str(row.get("user_id")), set()).add(str(row.get("id")))
+
+        # ---------------- Direct PostgREST RLS: recommendations ---------------- #
+        resp = await self.sb_get_as(None, "recommendations", {"select": "id", "limit": "200"})
+        check(
+            resp.status_code in (401, 403) or (resp.status_code == 200 and resp.json() == []),
+            f"RLS: anon recommendations read returned {resp.status_code}",
+        )
+        for label, token in (("citizen-a", ca), ("citizen-b", cb), ("authority-pending", pending)):
+            resp = await self.sb_get_as(token, "recommendations", {"select": "id", "limit": "200"})
+            check(
+                resp.status_code == 200 and resp.json() == [],
+                f"RLS: {label} should read no recommendations, got {resp.status_code}: {resp.text[:120]}",
+            )
+        for label, token in (("authority", auth), ("admin", admin)):
+            resp = await self.sb_get_as(token, "recommendations", {"select": "id", "limit": "200"})
+            check(resp.status_code == 200, f"RLS: {label} recommendations read returned {resp.status_code}")
+            ids = {str(row["id"]) for row in resp.json()}
+            check(ids == live_rec_ids, f"RLS: {label} recommendations ids mismatch live rows")
+
+        before_title = str(
+            (await self.sb_get("recommendations", {"id": f"eq.{self.r_a}", "select": "recommendation_title"}))[0][
+                "recommendation_title"
+            ]
+        )
+        for label, token in (("citizen-a", ca), ("authority-pending", pending), ("admin", admin)):
+            resp = await self.sb_rest(
+                "PATCH",
+                "recommendations",
+                params={"id": f"eq.{self.r_a}"},
+                json_body={"recommendation_title": "RLS tamper"},
+                headers=self.user_rest_headers(token),
+                prefer="return=representation",
+            )
+            if resp.status_code == 200:
+                check(resp.json() == [], f"RLS: {label} PATCH modified a recommendation")
+            else:
+                check(
+                    resp.status_code in (401, 403),
+                    f"RLS: {label} recommendation PATCH returned unexpected {resp.status_code}",
+                )
+        after_title = str(
+            (await self.sb_get("recommendations", {"id": f"eq.{self.r_a}", "select": "recommendation_title"}))[0][
+                "recommendation_title"
+            ]
+        )
+        check(after_title == before_title, "RLS: recommendation title changed after unauthorized PATCH")
+
+        insert_payload = {
+            "risk_discovery_id": self.d["d1"],
+            "complaint_group_id": self.g["g1"],
+            "recommendation_title": "RLS tamper insert",
+            "recommendation_description": "RLS tamper insert description",
+            "expected_safety_benefit": "RLS tamper insert benefit",
+            "supporting_evidence": {"items": ["tamper"]},
+            "limitations": ["tamper"],
+            "suggested_priority": "high",
+            "confidence": 0.5,
+        }
+        for label, token in (("citizen-a", ca), ("authority-pending", pending)):
+            resp = await self.sb_rest(
+                "POST",
+                "recommendations",
+                json_body=insert_payload,
+                headers=self.user_rest_headers(token),
+                prefer="return=representation",
+            )
+            check(
+                resp.status_code in (401, 403),
+                f"RLS: {label} recommendation insert expected 401/403, got {resp.status_code}: {resp.text[:160]}",
+            )
+        check(
+            len(await self.sb_get("recommendations", {"select": "id"})) == len(live_rec_ids),
+            "RLS: recommendation row count changed after denied inserts",
+        )
+
+        # ---------------- Direct PostgREST RLS: other tables ---------------- #
+        resp = await self.sb_get_as(None, "risk_discoveries", {"select": "id", "limit": "200"})
+        check(
+            resp.status_code in (401, 403) or (resp.status_code == 200 and resp.json() == []),
+            f"RLS: anon risk_discoveries read returned {resp.status_code}",
+        )
+        for label, token, expected in (
+            ("citizen-a", ca, {self.d["d1"]}),
+            ("citizen-b", cb, {self.d["d2"], self.d["d3"], self.d["d4"], self.d["d5"]}),
+            ("authority", auth, set(self.d.values())),
+            ("admin", admin, set(self.d.values())),
+            ("authority-pending", pending, set()),
+        ):
+            resp = await self.sb_get_as(token, "risk_discoveries", {"select": "id", "limit": "200"})
+            check(resp.status_code == 200, f"RLS: {label} risk_discoveries read returned {resp.status_code}")
+            ids = {str(row["id"]) for row in resp.json()}
+            check(
+                ids == expected,
+                f"RLS: {label} risk_discoveries ids mismatch ({len(ids)} != {len(expected)})",
+            )
+        resp = await self.sb_rest(
+            "PATCH",
+            "risk_discoveries",
+            params={"id": f"eq.{self.d['d1']}"},
+            json_body={"title": "RLS tamper"},
+            headers=self.user_rest_headers(ca),
+            prefer="return=representation",
+        )
+        if resp.status_code == 200:
+            check(resp.json() == [], "RLS: citizen PATCH modified a risk discovery")
+        else:
+            check(resp.status_code in (401, 403), f"RLS: citizen risk discovery PATCH returned {resp.status_code}")
+        stored_d1 = await self.sb_get("risk_discoveries", {"id": f"eq.{self.d['d1']}", "select": "title"})
+        check("Pedestrian safety risk at school crossing" in str(stored_d1[0]["title"]), "RLS: discovery title changed")
+
+        for label, token, expected in (
+            ("citizen-a", ca, {self.i["i2"]}),
+            ("citizen-b", cb, {self.i["i1"], self.i["i3"]}),
+            ("authority", auth, set(self.i.values())),
+            ("admin", admin, set(self.i.values())),
+            ("authority-pending", pending, set()),
+        ):
+            resp = await self.sb_get_as(token, "investigations", {"select": "id", "limit": "200"})
+            check(resp.status_code == 200, f"RLS: {label} investigations read returned {resp.status_code}")
+            ids = {str(row["id"]) for row in resp.json()}
+            check(ids == expected, f"RLS: {label} investigations ids mismatch ({len(ids)} != {len(expected)})")
+        resp = await self.sb_rest(
+            "PATCH",
+            "investigations",
+            params={"id": f"eq.{self.i['i2']}"},
+            json_body={"investigation_status": "completed"},
+            headers=self.user_rest_headers(ca),
+            prefer="return=representation",
+        )
+        if resp.status_code == 200:
+            check(resp.json() == [], "RLS: citizen PATCH modified an investigation")
+        else:
+            check(resp.status_code in (401, 403), f"RLS: citizen investigation PATCH returned {resp.status_code}")
+        stored_i2 = await self.sb_get("investigations", {"id": f"eq.{self.i['i2']}", "select": "investigation_status"})
+        check(stored_i2[0]["investigation_status"] == "in_progress", "RLS: investigation status changed")
+
+        for label, token, expected in (
+            ("citizen-a", ca, notification_ids_by_user.get(citizen_a_id, set())),
+            ("citizen-b", cb, notification_ids_by_user.get(citizen_b_id, set())),
+            ("authority", auth, notification_ids_by_user.get(self.users["authority"]["id"], set())),
+            ("admin", admin, notification_ids_by_user.get(self.users["admin"]["id"], set())),
+            ("authority-pending", pending, set()),
+        ):
+            resp = await self.sb_get_as(token, "notifications", {"select": "id", "limit": "200"})
+            check(resp.status_code == 200, f"RLS: {label} notifications read returned {resp.status_code}")
+            ids = {str(row["id"]) for row in resp.json()}
+            check(ids == expected, f"RLS: {label} notifications ids mismatch")
+        check(self.n1 in notification_ids_by_user.get(citizen_b_id, set()), "RLS: n1 should belong to citizen-b")
+        check(self.n1 not in notification_ids_by_user.get(citizen_a_id, set()), "RLS: n1 should not belong to citizen-a")
+
+        for label, token, expected in (
+            ("citizen-a", ca, {self.c["a"], self.c["b"]}),
+            ("citizen-b", cb, {self.c["c"], self.c["d"], self.c["e"], self.c["f"]}),
+            ("authority", auth, set(self.c.values())),
+            ("admin", admin, set(self.c.values())),
+            ("authority-pending", pending, set()),
+        ):
+            resp = await self.sb_get_as(token, "complaints", {"select": "id", "limit": "200"})
+            check(resp.status_code == 200, f"RLS: {label} complaints read returned {resp.status_code}")
+            ids = {str(row["id"]) for row in resp.json()}
+            check(ids == expected, f"RLS: {label} complaints ids mismatch ({len(ids)} != {len(expected)})")
+
+        for table in ("complaint_groups", "complaint_group_members", "risk_assessments"):
+            resp = await self.sb_get_as(ca, table, {"select": "id", "limit": "50"})
+            check(
+                resp.status_code == 200 and resp.json() == [],
+                f"RLS: citizen-a should not directly read {table}",
+            )
+        for table in ("complaint_groups", "complaint_group_members"):
+            resp = await self.sb_get_as(auth, table, {"select": "id", "limit": "200"})
+            check(resp.status_code == 200, f"RLS: authority {table} read returned {resp.status_code}")
+            check(len(resp.json()) >= 6, f"RLS: authority {table} should read seeded rows")
+        resp = await self.sb_get_as(ca, "profiles", {"select": "id", "limit": "200"})
+        check(resp.status_code == 200, "RLS: citizen-a profiles read failed")
+        check(
+            {str(row["id"]) for row in resp.json()} == {citizen_a_id},
+            "RLS: citizen-a should only read own profile",
+        )
+        resp = await self.sb_get_as(auth, "profiles", {"select": "id", "limit": "200"})
+        check(resp.status_code == 200, "RLS: authority profiles read failed")
+        profile_ids = {str(row["id"]) for row in resp.json()}
+        check(
+            {user["id"] for user in self.users.values()} <= profile_ids,
+            "RLS: authority should read all test profiles",
+        )
+
+        # ---------------- API role boundaries ---------------- #
+        phase6_gets = (
+            "/dashboard/authority",
+            "/dashboard/admin",
+            "/risks/map",
+            "/risks/hotspots",
+            "/recommendations",
+            f"/recommendations/{self.r_a}",
+            "/analytics/complaints",
+            "/analytics/risks",
+            "/analytics/investigations",
+            "/analytics/recommendations",
+            "/analytics/export?dataset=complaints",
+        )
+        for path in phase6_gets:
+            anon = await self.api("GET", path)
+            check(anon.status_code == 401, f"GET {path} anon expected 401, got {anon.status_code}")
+            for label in ("citizen-a", "citizen-b", "authority-pending"):
+                resp = await self.api("GET", path, token=self.token(label))
+                check(
+                    resp.status_code == 403,
+                    f"GET {path} as {label} expected 403, got {resp.status_code}",
+                )
+        admin_only = await self.api("GET", "/dashboard/admin", token=auth)
+        check(admin_only.status_code == 403, f"/dashboard/admin as authority expected 403, got {admin_only.status_code}")
+
+        # ---------------- Citizen API privacy ---------------- #
+        resp_a_my = await self.api("GET", "/complaints/my", token=ca, expect=200)
+        a_my_ids = {str(item["id"]) for item in (resp_a_my.json().get("complaints") or [])}
+        check(a_my_ids == {self.c["a"], self.c["b"]}, f"citizen-a /complaints/my ids mismatch: {a_my_ids}")
+        resp_b_my = await self.api("GET", "/complaints/my", token=cb, expect=200)
+        b_my_ids = {str(item["id"]) for item in (resp_b_my.json().get("complaints") or [])}
+        check(
+            b_my_ids == {self.c["c"], self.c["d"], self.c["e"], self.c["f"]},
+            f"citizen-b /complaints/my ids mismatch: {b_my_ids}",
+        )
+        check(citizen_b_email not in resp_a_my.text and citizen_b_id not in resp_a_my.text, "citizen-a /complaints/my leaks citizen-b identity")
+        check(citizen_a_email not in resp_b_my.text and citizen_a_id not in resp_b_my.text, "citizen-b /complaints/my leaks citizen-a identity")
+        for cid in ("c", "d", "e", "f"):
+            check(self.c[cid] not in resp_a_my.text, "citizen-a /complaints/my leaks other complaint id")
+        for cid in ("a", "b"):
+            check(self.c[cid] not in resp_b_my.text, "citizen-b /complaints/my leaks other complaint id")
+
+        cross_a = await self.api("GET", f"/complaints/{self.c['c']}", token=ca)
+        check(
+            cross_a.status_code in (403, 404),
+            f"citizen-a reading citizen-b complaint expected 403/404, got {cross_a.status_code}",
+        )
+        check(f"Private description {self.run_id}" not in cross_a.text, "citizen-a cross-complaint response leaks description")
+        own_a = await self.api("GET", f"/complaints/{self.c['a']}", token=ca, expect=200)
+        check(own_a.json()["complaint"]["id"] == self.c["a"], "citizen-a own complaint detail mismatch")
+        for token in (ca, cb):
+            resp = await self.api("GET", "/complaints", token=token)
+            check(resp.status_code == 403, f"citizen GET /complaints expected 403, got {resp.status_code}")
+
+        # Risks list/detail privacy.
+        risks_a_resp = await self.api("GET", "/risks", token=ca, expect=200)
+        risks_a = risks_a_resp.json()
+        risks_a_ids = {str(item["id"]) for item in (risks_a.get("risks") or [])}
+        check(risks_a_ids == {self.d["d1"]}, f"citizen-a /risks ids mismatch: {risks_a_ids}")
+        risks_b_resp = await self.api("GET", "/risks", token=cb, expect=200)
+        risks_b = risks_b_resp.json()
+        risks_b_ids = {str(item["id"]) for item in (risks_b.get("risks") or [])}
+        check(
+            risks_b_ids == {self.d["d2"], self.d["d3"], self.d["d4"], self.d["d5"]},
+            f"citizen-b /risks ids mismatch: {risks_b_ids}",
+        )
+        check(self.d["d6"] not in risks_a_resp.text and self.d["d6"] not in risks_b_resp.text, "citizen /risks exposes dismissed discovery")
+        detail_d1_resp = await self.api("GET", f"/risks/{self.d['d1']}", token=ca, expect=200)
+        risk_d1 = detail_d1_resp.json().get("risk") or {}
+        supporting_d1 = risk_d1.get("supporting_complaints") or []
+        check(len(supporting_d1) == 2, f"citizen-a d1 should see 2 own supporting complaints, saw {len(supporting_d1)}")
+        check(
+            {str(item.get("complaint_id")) for item in supporting_d1} == {self.c["a"], self.c["b"]},
+            "citizen-a d1 sees wrong supporting complaints",
+        )
+        check(all("description" not in item for item in supporting_d1), "citizen-a d1 supporting complaint exposes description")
+        check(risk_d1.get("supporting_ai_findings") == [], "citizen-a d1 exposed AI findings")
+        for other_cid in ("c", "d", "e", "f"):
+            check(self.c[other_cid] not in detail_d1_resp.text, "citizen-a d1 leaked citizen-b complaint id")
+        check(citizen_b_id not in detail_d1_resp.text and citizen_b_email not in detail_d1_resp.text, "citizen-a d1 leaked citizen-b identity")
+        for address in self.private_addresses:
+            check(address not in detail_d1_resp.text, "citizen-a d1 leaked a private address")
+        check(f"Private description {self.run_id}" not in detail_d1_resp.text, "citizen-a d1 leaked complaint description")
+        detail_d1_b = await self.api("GET", f"/risks/{self.d['d1']}", token=cb)
+        check(detail_d1_b.status_code == 403, f"citizen-b reading d1 expected 403, got {detail_d1_b.status_code}")
+        detail_d2_b_resp = await self.api("GET", f"/risks/{self.d['d2']}", token=cb, expect=200)
+        supporting_d2 = (detail_d2_b_resp.json().get("risk") or {}).get("supporting_complaints") or []
+        check(
+            len(supporting_d2) == 1 and str(supporting_d2[0].get("complaint_id")) == self.c["c"],
+            "citizen-b d2 should see exactly own supporting complaint",
+        )
+        check(self.c["a"] not in detail_d2_b_resp.text and self.c["b"] not in detail_d2_b_resp.text, "citizen-b d2 leaked citizen-a complaint ids")
+        check(citizen_a_id not in detail_d2_b_resp.text and citizen_a_email not in detail_d2_b_resp.text, "citizen-b d2 leaked citizen-a identity")
+        for address in self.private_addresses:
+            check(address not in detail_d2_b_resp.text, "citizen-b d2 leaked a private address")
+        check(f"Private description {self.run_id}" not in detail_d2_b_resp.text, "citizen-b d2 leaked complaint description")
+        detail_d2_a = await self.api("GET", f"/risks/{self.d['d2']}", token=ca)
+        check(detail_d2_a.status_code == 403, f"citizen-a reading d2 expected 403, got {detail_d2_a.status_code}")
+
+        # Investigations list/detail privacy.
+        inv_a_resp = await self.api("GET", "/investigations", token=ca, expect=200)
+        inv_a_ids = {str(item["id"]) for item in (inv_a_resp.json().get("investigations") or [])}
+        check(inv_a_ids == {self.i["i2"]}, f"citizen-a /investigations ids mismatch: {inv_a_ids}")
+        inv_b_resp = await self.api("GET", "/investigations", token=cb, expect=200)
+        inv_b_ids = {str(item["id"]) for item in (inv_b_resp.json().get("investigations") or [])}
+        check(inv_b_ids == {self.i["i1"], self.i["i3"]}, f"citizen-b /investigations ids mismatch: {inv_b_ids}")
+        detail_i2_resp = await self.api("GET", f"/investigations/{self.i['i2']}", token=ca, expect=200)
+        detail_i2 = detail_i2_resp.json()
+        citizen_i2 = detail_i2.get("investigation") or {}
+        for hidden in (
+            "assigned_authority_id",
+            "risk_discovery_id",
+            "complaint_group_id",
+            "supporting_evidence",
+            "investigation_reason",
+        ):
+            check(hidden not in citizen_i2, f"citizen investigation detail leaked {hidden}")
+        check("complaint_group" not in detail_i2, "citizen investigation detail exposed complaint group")
+        check(citizen_i2.get("conclusion") is None, "in-progress citizen investigation should have no conclusion")
+        evidence_for_a = detail_i2.get("evidence_requests") or []
+        check(
+            any(str(item.get("id")) == self.er1 for item in evidence_for_a),
+            "citizen-a linked investigation detail missing open evidence request",
+        )
+        check(citizen_b_id not in detail_i2_resp.text and citizen_b_email not in detail_i2_resp.text, "citizen-a investigation detail leaked citizen-b identity")
+        check(self.c["c"] not in detail_i2_resp.text and self.c["d"] not in detail_i2_resp.text, "citizen-a investigation detail leaked citizen-b complaint ids")
+        for address in self.private_addresses:
+            check(address not in detail_i2_resp.text, "citizen-a investigation detail leaked a private address")
+        check(f"Private description {self.run_id}" not in detail_i2_resp.text, "citizen-a investigation detail leaked description")
+        detail_i2_b = await self.api("GET", f"/investigations/{self.i['i2']}", token=cb)
+        check(detail_i2_b.status_code == 403, f"citizen-b reading i2 expected 403, got {detail_i2_b.status_code}")
+        detail_i1_a = await self.api("GET", f"/investigations/{self.i['i1']}", token=ca)
+        check(detail_i1_a.status_code == 403, f"citizen-a reading i1 expected 403, got {detail_i1_a.status_code}")
+        detail_i1_b_resp = await self.api("GET", f"/investigations/{self.i['i1']}", token=cb, expect=200)
+        citizen_i1 = detail_i1_b_resp.json().get("investigation") or {}
+        check(citizen_i1.get("conclusion") == self.conclusion, "citizen-b completed investigation missing final conclusion")
+        check(citizen_i1.get("investigation_status") == "completed", "citizen-b completed investigation status mismatch")
+        check(citizen_a_id not in detail_i1_b_resp.text and citizen_a_email not in detail_i1_b_resp.text, "citizen-b investigation detail leaked citizen-a identity")
+        check(self.c["a"] not in detail_i1_b_resp.text and self.c["b"] not in detail_i1_b_resp.text, "citizen-b investigation detail leaked citizen-a complaint ids")
+        for address in self.private_addresses:
+            check(address not in detail_i1_b_resp.text, "citizen-b investigation detail leaked a private address")
+
+        # Evidence requests + notifications.
+        for label, token, other_id, other_email in (
+            ("citizen-a", ca, citizen_b_id, citizen_b_email),
+            ("citizen-b", cb, citizen_a_id, citizen_a_email),
+        ):
+            req_resp = await self.api("GET", "/evidence-requests", token=token, expect=200)
+            req_ids = {str(item["id"]) for item in (req_resp.json().get("evidence_requests") or [])}
+            check(self.er1 in req_ids, f"{label} should see the active open evidence request")
+            check(other_id not in req_resp.text and other_email not in req_resp.text, f"{label} evidence request list leaked other citizen identity")
+            check(f"Private description {self.run_id}" not in req_resp.text, f"{label} evidence request list leaked description")
+            for address in self.private_addresses:
+                check(address not in req_resp.text, f"{label} evidence request list leaked address")
+
+        notif_a_resp = await self.api("GET", "/notifications", token=ca, expect=200)
+        notif_a_ids = {str(item["id"]) for item in (notif_a_resp.json().get("notifications") or [])}
+        check(notif_a_ids == notification_ids_by_user.get(citizen_a_id, set()), "citizen-a notifications mismatch")
+        check(self.n1 not in notif_a_resp.text, "citizen-a notifications leaked citizen-b notification")
+        notif_b_resp = await self.api("GET", "/notifications", token=cb, expect=200)
+        notif_b_ids = {str(item["id"]) for item in (notif_b_resp.json().get("notifications") or [])}
+        check(self.n1 in notif_b_ids, "citizen-b notifications missing n1")
+        check(notif_b_ids == notification_ids_by_user.get(citizen_b_id, set()), "citizen-b notifications mismatch")
+        check(citizen_a_id not in notif_b_resp.text and citizen_a_email not in notif_b_resp.text, "citizen-b notifications leaked citizen-a identity")
+        cross_read = await self.api("PATCH", f"/notifications/{self.n1}/read", token=ca)
+        check(cross_read.status_code == 403, f"citizen-a marking citizen-b notification expected 403, got {cross_read.status_code}")
+        own_read = await self.api("PATCH", f"/notifications/{self.n1}/read", token=cb, expect=200)
+        check(own_read.json()["notification"]["is_read"] is True, "citizen-b marking own notification read failed")
+        stored_notif = await self.sb_get("notifications", {"id": f"eq.{self.n1}", "select": "is_read"})
+        check(stored_notif[0]["is_read"] is True, "notification read state not persisted")
+        await self.sb_rest(
+            "PATCH",
+            "notifications",
+            params={"id": f"eq.{self.n1}"},
+            json_body={"is_read": False, "read_at": None},
+        )
+
+        # Secrets must not appear in any citizen-visible response.
+        for label, text in (
+            ("citizen-a risks", risks_a_resp.text + detail_d1_resp.text),
+            ("citizen-a investigations", inv_a_resp.text + detail_i2_resp.text),
+            ("citizen-a notifications", notif_a_resp.text),
+            ("citizen-b risks", risks_b_resp.text + detail_d2_b_resp.text),
+            ("citizen-b investigations", inv_b_resp.text + detail_i1_b_resp.text),
+            ("citizen-b notifications", notif_b_resp.text),
+        ):
+            self._assert_no_secrets(text, label)
+
+        return (
+            "direct PostgREST RLS verified: recommendations hidden from citizens/pending, readable by "
+            "authority/admin, writes denied for citizen/pending/admin (DB unchanged); discoveries, "
+            "investigations, complaints, notifications and profiles scoped correctly; Phase 6 endpoints "
+            "401 anon/403 citizen+pending; citizen complaint/risk/investigation/evidence/notification "
+            "APIs expose only own or redacted data with final conclusions and no cross-citizen leaks"
+        )
+
+    # ------------------------------------------------------------------
+    # Cleanup
+    # ------------------------------------------------------------------
+    async def cleanup(self) -> tuple[bool, str]:
+        assert self.client is not None
+        problems: list[str] = []
+
+        def delete_result(label: str, status: int) -> None:
+            if status not in (200, 204):
+                problems.append(f"delete {label} returned {status}")
+
+        # Collect rows created indirectly.
+        try:
+            if self.tracked_discoveries:
+                disc_filter = f"in.({','.join(sorted(self.tracked_discoveries))})"
+                rows = await self.sb_get(
+                    "recommendations", {"risk_discovery_id": disc_filter, "select": "id"}
+                )
+                for row in rows:
+                    if row.get("id"):
+                        self.tracked_recommendations.add(str(row["id"]))
+            if self.tracked_investigations:
+                inv_filter = f"in.({','.join(sorted(self.tracked_investigations))})"
+                rows = await self.sb_get(
+                    "recommendations", {"investigation_id": inv_filter, "select": "id"}
+                )
+                for row in rows:
+                    if row.get("id"):
+                        self.tracked_recommendations.add(str(row["id"]))
+                rows = await self.sb_get(
+                    "evidence_requests", {"investigation_id": inv_filter, "select": "id"}
+                )
+                for row in rows:
+                    if row.get("id") and str(row["id"]) not in self.tracked_requests:
+                        self.tracked_requests.append(str(row["id"]))
+            if self.tracked_users:
+                user_filter = f"in.({','.join(self.tracked_users)})"
+                rows = await self.sb_get(
+                    "notifications", {"user_id": user_filter, "select": "id"}
+                )
+                for row in rows:
+                    if row.get("id") and str(row["id"]) not in self.tracked_notifications:
+                        self.tracked_notifications.append(str(row["id"]))
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"collect related rows: {type(exc).__name__}")
+
+        # Delete children before parents.
+        try:
+            if self.tracked_recommendations:
+                rec_filter = f"in.({','.join(sorted(self.tracked_recommendations))})"
+                delete_result(
+                    "recommendations",
+                    await self.sb_delete("recommendations", {"id": rec_filter}),
+                )
+            if self.tracked_discoveries:
+                disc_filter = f"in.({','.join(sorted(self.tracked_discoveries))})"
+                delete_result(
+                    "recommendations by discovery",
+                    await self.sb_delete("recommendations", {"risk_discovery_id": disc_filter}),
+                )
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"delete recommendations failed: {type(exc).__name__}")
+
+        notif_deletions: list[tuple[str, dict[str, Any]]] = []
+        if self.tracked_notifications:
+            notif_deletions.append(
+                ("notifications by id", {"id": f"in.({','.join(sorted(self.tracked_notifications))})"})
+            )
+        if self.tracked_users:
+            notif_deletions.append(
+                ("notifications by user", {"user_id": f"in.({','.join(self.tracked_users)})"})
+            )
+        if self.tracked_investigations:
+            notif_deletions.append(
+                (
+                    "notifications by investigation",
+                    {"related_investigation_id": f"in.({','.join(sorted(self.tracked_investigations))})"},
+                )
+            )
+        if self.tracked_requests:
+            notif_deletions.append(
+                (
+                    "notifications by request",
+                    {"related_evidence_request_id": f"in.({','.join(sorted(self.tracked_requests))})"},
+                )
+            )
+        if self.tracked_discoveries:
+            notif_deletions.append(
+                (
+                    "notifications by discovery",
+                    {"related_risk_discovery_id": f"in.({','.join(sorted(self.tracked_discoveries))})"},
+                )
+            )
+        for label, params in notif_deletions:
+            try:
+                delete_result(label, await self.sb_delete("notifications", params))
+            except Exception as exc:  # noqa: BLE001
+                problems.append(f"delete {label} failed: {type(exc).__name__}")
+
+        try:
+            if self.tracked_investigations:
+                inv_filter = f"in.({','.join(sorted(self.tracked_investigations))})"
+                for table in ("evidence_submissions", "evidence_requests", "investigation_actions"):
+                    delete_result(
+                        f"{table} by investigation",
+                        await self.sb_delete(table, {"investigation_id": inv_filter}),
+                    )
+            if self.tracked_requests:
+                req_filter = f"in.({','.join(sorted(self.tracked_requests))})"
+                delete_result(
+                    "evidence_requests by id",
+                    await self.sb_delete("evidence_requests", {"id": req_filter}),
+                )
+            if self.tracked_investigations:
+                inv_filter = f"in.({','.join(sorted(self.tracked_investigations))})"
+                delete_result(
+                    "investigations by id",
+                    await self.sb_delete("investigations", {"id": inv_filter}),
+                )
+            if self.tracked_groups:
+                group_filter = f"in.({','.join(sorted(self.tracked_groups))})"
+                delete_result(
+                    "investigations by group",
+                    await self.sb_delete("investigations", {"complaint_group_id": group_filter}),
+                )
+            if self.tracked_discoveries:
+                disc_filter = f"in.({','.join(sorted(self.tracked_discoveries))})"
+                delete_result(
+                    "risk_discoveries by id",
+                    await self.sb_delete("risk_discoveries", {"id": disc_filter}),
+                )
+            if self.tracked_groups:
+                group_filter = f"in.({','.join(sorted(self.tracked_groups))})"
+                delete_result(
+                    "risk_discoveries by group",
+                    await self.sb_delete("risk_discoveries", {"complaint_group_id": group_filter}),
+                )
+            if self.tracked_complaints:
+                com_filter = f"in.({','.join(sorted(self.tracked_complaints))})"
+                delete_result(
+                    "complaint_group_members by complaint",
+                    await self.sb_delete("complaint_group_members", {"complaint_id": com_filter}),
+                )
+            if self.tracked_groups:
+                group_filter = f"in.({','.join(sorted(self.tracked_groups))})"
+                delete_result(
+                    "complaint_group_members by group",
+                    await self.sb_delete("complaint_group_members", {"complaint_group_id": group_filter}),
+                )
+            if self.tracked_complaints:
+                com_filter = f"in.({','.join(sorted(self.tracked_complaints))})"
+                for table in (
+                    "risk_assessments",
+                    "complaint_ai_analyses",
+                    "ai_processing_jobs",
+                    "complaint_evidence",
+                ):
+                    delete_result(
+                        f"{table} by complaint",
+                        await self.sb_delete(table, {"complaint_id": com_filter}),
+                    )
+            if self.tracked_groups:
+                group_filter = f"in.({','.join(sorted(self.tracked_groups))})"
+                delete_result(
+                    "complaint_groups",
+                    await self.sb_delete("complaint_groups", {"id": group_filter}),
+                )
+            if self.tracked_complaints:
+                com_filter = f"in.({','.join(sorted(self.tracked_complaints))})"
+                delete_result(
+                    "complaints",
+                    await self.sb_delete("complaints", {"id": com_filter}),
+                )
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"delete content rows failed: {type(exc).__name__}")
+
+        for user_id in list(self.tracked_users):
+            try:
+                resp = await self.client.delete(
+                    f"{self.supabase_url}/auth/v1/admin/users/{user_id}",
+                    headers=self.service_headers(),
+                    timeout=30.0,
+                )
+                if resp.status_code not in (200, 204, 404):
+                    problems.append(f"delete auth user returned {resp.status_code}")
+            except Exception as exc:  # noqa: BLE001
+                problems.append(f"delete auth user failed: {type(exc).__name__}")
+
+        # Verification that nothing from this run remains.
+        try:
+            for table in CONTENT_TABLES:
+                rows = await self.sb_get(table, {"select": "id", "limit": "50"})
+                if rows:
+                    problems.append(f"residual rows in {table}: {len(rows)}")
+            if self.tracked_users:
+                user_filter = f"in.({','.join(self.tracked_users)})"
+                rows = await self.sb_get("profiles", {"id": user_filter, "select": "id"})
+                if rows:
+                    problems.append(f"residual profiles: {len(rows)}")
+                for user_id in self.tracked_users:
+                    resp = await self.client.get(
+                        f"{self.supabase_url}/auth/v1/admin/users/{user_id}",
+                        headers=self.service_headers(),
+                        timeout=20.0,
+                    )
+                    if resp.status_code == 200:
+                        problems.append(f"auth user still exists: {user_id[:8]}")
+            for table, field in (("complaints", "title"), ("risk_discoveries", "title"), ("investigations", "title")):
+                rows = await self.sb_get(
+                    table, {field: f"ilike.*{self.run_id}*", "select": f"id,{field}"}
+                )
+                if rows:
+                    problems.append(f"residual run-id rows in {table}: {len(rows)}")
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"verification failed: {type(exc).__name__}")
+
+        if problems:
+            return False, "; ".join(problems)
+        return (
+            True,
+            f"removed {len(self.tracked_complaints)} complaints, {len(self.tracked_groups)} groups, "
+            f"{len(self.tracked_discoveries)} discoveries, {len(self.tracked_investigations)} investigations, "
+            f"{len(self.tracked_requests)} evidence requests, {len(self.tracked_notifications)} notifications, "
+            f"{len(self.tracked_recommendations)} recommendations, {len(self.tracked_users)} auth users; "
+            "all content tables empty and no test rows remain",
+        )
+
+
+async def wait_for_health(
+    base_url: str, proc: subprocess.Popen, log_path: Path, timeout: float
+) -> None:
+    deadline = time.monotonic() + timeout
+    last_error = ""
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                tail = ""
+                try:
+                    tail = log_path.read_text(encoding="utf-8", errors="replace")[-1500:]
+                except OSError:
+                    pass
+                raise LiveTestFailure(f"uvicorn exited early with code {proc.returncode}: {tail}")
+            try:
+                response = await client.get(f"{base_url}/health")
+                if response.status_code == 200:
+                    return
+                last_error = f"status {response.status_code}"
+            except Exception as exc:  # noqa: BLE001
+                last_error = type(exc).__name__
+            await asyncio.sleep(0.5)
+    raise LiveTestFailure(f"server did not become healthy within {timeout}s ({last_error})")
+
+
+async def run() -> int:
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    log_path = Path(tempfile.gettempdir()) / f"roadsage_live_p6_{int(time.time())}.log"
+    log_file = log_path.open("w", encoding="utf-8")
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    server_command = [
+        sys.executable,
+        "-m",
+        "uvicorn",
+        "app.main:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--log-level",
+        "info",
+    ]
+    proc = subprocess.Popen(
+        server_command,
+        cwd=str(BACKEND_DIR),
+        env=env,
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+    )
+
+    runner = Phase6LiveRunner(base_url)
+    print(f"RoadSage Phase 6 live intelligence verification - run id {runner.run_id}", flush=True)
+    print(f"Server: {base_url} (log: {log_path})", flush=True)
+    cleanup_ok = False
+    cleanup_detail = "cleanup did not run"
+    try:
+        await wait_for_health(base_url, proc, log_path, timeout=90.0)
+        runner.client = httpx.AsyncClient(timeout=60.0)
+        setup_ok = await runner.step("setup: health, config, test users, empty baseline", runner.test_setup)
+        if setup_ok:
+            steps: list[tuple[str, Callable[[], Awaitable[str]]]] = [
+                ("1. seed Phase 6 fixtures via service role", runner.test_seed),
+                ("2. authority + admin dashboards before review", runner.test_dashboards_pre_review),
+                ("3. interactive risk map markers, filters, colors + privacy", runner.test_map),
+                ("4. geographic hotspots (compatible-category DBSCAN)", runner.test_hotspots),
+                ("5. evidence-based AI recommendation generation (real Groq)", runner.test_recommendation_generation),
+                ("6. recommendation list/detail/review/edit/status workflow + roles", runner.test_recommendation_review),
+                ("7. authority + admin dashboards after review", runner.test_dashboards_post_review),
+                ("8. analytics calculations, filters + role boundaries", runner.test_analytics),
+                ("9. CSV exports: headers, filters, injection safety, roles", runner.test_csv_exports),
+                ("10. RLS direct access + citizen API privacy", runner.test_rls_and_citizen_privacy),
+            ]
+            for name, fn in steps:
+                await runner.step(name, fn)
+        else:
+            print("Skipping remaining steps because setup failed.", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"FATAL: {type(exc).__name__}: {exc}", flush=True)
+        runner.results.append(("fatal", False, f"{type(exc).__name__}: {exc}"))
+    finally:
+        if runner.client is not None:
+            try:
+                cleanup_ok, cleanup_detail = await runner.cleanup()
+            except Exception as exc:  # noqa: BLE001
+                cleanup_ok, cleanup_detail = False, f"cleanup crashed: {type(exc).__name__}: {exc}"
+            print(f"{'PASS' if cleanup_ok else 'FAIL'}  cleanup: {cleanup_detail}", flush=True)
+            await runner.client.aclose()
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
+        log_file.close()
+
+    passed = sum(1 for _, ok, _ in runner.results if ok)
+    failed = sum(1 for _, ok, _ in runner.results if not ok)
+    print("\n================ LIVE PHASE 6 INTELLIGENCE SUMMARY ================", flush=True)
+    for name, ok, detail in runner.results:
+        print(f"[{'PASS' if ok else 'FAIL'}] {name}", flush=True)
+        if not ok:
+            print(f"       {detail}", flush=True)
+    print(
+        f"Steps: {passed} passed, {failed} failed; cleanup: {'ok' if cleanup_ok else 'FAILED'}; "
+        f"server log: {log_path}",
+        flush=True,
+    )
+    print(
+        "Note: OpenAI vision was NOT exercised (not part of Phase 6). "
+        "Real Groq recommendation generation and live Supabase phases were exercised.",
+        flush=True,
+    )
+    return 0 if (failed == 0 and cleanup_ok) else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(asyncio.run(run()))
+    except KeyboardInterrupt:
+        sys.exit(130)

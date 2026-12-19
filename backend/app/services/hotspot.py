@@ -9,6 +9,7 @@ officially confirmed dangerous zones.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import math
 from collections import Counter
@@ -427,15 +428,17 @@ def filter_discovery_rows(
 
 
 async def load_hotspot_context() -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    discoveries = await get_all_rows(
-        "risk_discoveries",
-        {"select": "*", "order": "created_at.desc"},
-    )
-    investigations = await get_all_rows(
-        "investigations",
-        {
-            "select": "id,risk_discovery_id,title,investigation_status,priority,conclusion,updated_at",
-        },
+    discoveries, investigations = await asyncio.gather(
+        get_all_rows(
+            "risk_discoveries",
+            {"select": "*", "order": "created_at.desc"},
+        ),
+        get_all_rows(
+            "investigations",
+            {
+                "select": "id,risk_discovery_id,title,investigation_status,priority,conclusion,updated_at",
+            },
+        ),
     )
     investigation_map: dict[str, dict[str, Any]] = {}
     for row in investigations:

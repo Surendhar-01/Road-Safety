@@ -43,6 +43,8 @@ import { RiskMapPage } from '../pages/RiskMapPage'
 import { RecommendationsPage } from '../pages/RecommendationsPage'
 import { AnalyticsPage } from '../pages/AnalyticsPage'
 import { NotificationsPage } from '../pages/NotificationsPage'
+import { AdminCitizensPage } from '../pages/AdminCitizensPage'
+import { AdminAuthorityManagementPage } from '../pages/AdminAuthorityManagementPage'
 
 export function AppRoutes() {
   return (
@@ -144,8 +146,8 @@ export function AppRoutes() {
             }
           >
             <Route path="/admin/dashboard" element={<AdminDashboard />} />
-            <Route path="/admin/citizens" element={<DashboardPlaceholder title="Citizen Management" />} />
-            <Route path="/admin/authorities" element={<DashboardPlaceholder title="Authority Management" />} />
+            <Route path="/admin/citizens" element={<AdminCitizensPage />} />
+            <Route path="/admin/authorities" element={<AdminAuthorityManagementPage />} />
             <Route path="/admin/reports" element={<ReportManagementPage role="admin" />} />
             <Route path="/admin/reports/:complaintId" element={<ComplaintDetailPage role="admin" />} />
             <Route path="/admin/ai" element={<AdminAiMonitoringPage />} />

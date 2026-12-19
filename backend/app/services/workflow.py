@@ -12,6 +12,7 @@ from fastapi import HTTPException, status as http_status
 from app.api.routes.auth import get_profile_for_user
 from app.api.security import authorize_profile_role
 from app.core.config import get_settings
+from app.core.http import pooled_http_client
 from app.services.service_db import (
     ServiceDBError,
     get_rows,
@@ -397,11 +398,12 @@ async def sign_storage_path(storage_path: str | None) -> str | None:
         from urllib.parse import quote
 
         encoded_path = quote(storage_path.lstrip("/"), safe="/")
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with pooled_http_client(15.0) as client:
             signed = await client.post(
                 f"{settings.supabase_url.rstrip('/')}/storage/v1/object/sign/roadsage-evidence/{encoded_path}",
                 headers=headers,
                 json={"expiresIn": 300},
+                timeout=15.0,
             )
         if signed.status_code >= 400:
             return None

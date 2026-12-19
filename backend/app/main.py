@@ -6,9 +6,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.routes.ai import router as ai_router
+from app.api.routes.admin_authorities import router as admin_authorities_router
 from app.api.routes.analytics import router as analytics_router
 from app.api.routes.auth import router as auth_router
 from app.api.routes.complaints import router as complaints_router
+from app.api.routes.citizens import router as citizens_router
 from app.api.routes.dashboard import router as dashboard_router
 from app.api.routes.evidence_requests import router as evidence_requests_router
 from app.api.routes.health import router as health_router
@@ -69,8 +71,10 @@ app.include_router(health_router)
 
 api_router = APIRouter(prefix="/api/v1")
 api_router.include_router(ai_router)
+api_router.include_router(admin_authorities_router)
 api_router.include_router(analytics_router)
 api_router.include_router(complaints_router)
+api_router.include_router(citizens_router)
 api_router.include_router(dashboard_router)
 api_router.include_router(evidence_requests_router)
 api_router.include_router(investigations_router)

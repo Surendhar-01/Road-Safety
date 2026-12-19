@@ -3,7 +3,9 @@ import { environment } from '../config/environment'
 
 export const api = axios.create({
   baseURL: environment.apiBaseUrl,
-  timeout: 10_000,
+  // Some endpoints aggregate several Supabase queries; allow enough time on
+  // slower connections so opening a complaint does not fail with a timeout.
+  timeout: 45_000,
 })
 
 interface ValidationIssue {

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 from datetime import datetime
@@ -10,6 +11,7 @@ import httpx
 from app.api.security import authorize_profile_role, get_authenticated_user
 from app.api.routes.auth import get_profile_for_user
 from app.core.config import get_settings
+from app.core.http import pooled_http_client
 from app.services.ai_processing import schedule_analysis
 
 logger = logging.getLogger(__name__)
@@ -126,11 +128,12 @@ async def rest_request(
     supplied_headers = kwargs.pop("headers", None)
     if supplied_headers:
         request_headers.update(supplied_headers)
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with pooled_http_client(30.0) as client:
         return await client.request(
             method,
             f"{settings.supabase_url.rstrip('/')}/rest/v1/{path}",
             headers=request_headers,
+            timeout=30.0,
             **kwargs,
         )
 
@@ -153,10 +156,11 @@ async def create_complaint(
     settings = get_settings()
     headers = supabase_headers(user["access_token"])
 
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with pooled_http_client(30.0) as client:
         duplicate = await client.get(
             f"{settings.supabase_url.rstrip('/')}/rest/v1/complaints",
             headers=headers,
+            timeout=30.0,
             params={
                 "select": "id",
                 "user_id": f"eq.{user['id']}",
@@ -253,9 +257,6 @@ async def list_complaints(
     limit: int = Query(default=20, ge=1, le=100),
     user: dict = Depends(get_authenticated_user),
 ):
-    role, _ = await get_role(user)
-    if role not in ("authority", "admin"):
-        raise HTTPException(status_code=403, detail="Authority or Admin access required")
     validate_filters(
         category=category,
         severity=severity,
@@ -281,7 +282,12 @@ async def list_complaints(
             f"road_name.ilike.*{search_term}*)"
         )
 
-    response = await rest_request("GET", "complaints", user["access_token"], params=params)
+    (role, _), response = await asyncio.gather(
+        get_role(user),
+        rest_request("GET", "complaints", user["access_token"], params=params),
+    )
+    if role not in ("authority", "admin"):
+        raise HTTPException(status_code=403, detail="Authority or Admin access required")
     if response.status_code != 200:
         raise HTTPException(status_code=502, detail="Could not retrieve complaints")
     return {"complaints": response.json()}
@@ -292,9 +298,11 @@ async def get_complaint(
     complaint_id: str,
     user: dict = Depends(get_authenticated_user),
 ):
-    role, _ = await get_role(user)
     params = {"select": "*", "id": f"eq.{complaint_id}"}
-    response = await rest_request("GET", "complaints", user["access_token"], params=params)
+    (role, _), response = await asyncio.gather(
+        get_role(user),
+        rest_request("GET", "complaints", user["access_token"], params=params),
+    )
     if response.status_code != 200:
         raise HTTPException(status_code=502, detail="Could not retrieve the complaint")
     rows = response.json()
@@ -395,25 +403,26 @@ async def list_evidence(
     complaint_id: str,
     user: dict = Depends(get_authenticated_user),
 ):
-    role, _ = await get_role(user)
-    complaint = await rest_request(
-        "GET",
-        "complaints",
-        user["access_token"],
-        params={"select": "id,user_id", "id": f"eq.{complaint_id}"},
+    (role, _), complaint, response = await asyncio.gather(
+        get_role(user),
+        rest_request(
+            "GET",
+            "complaints",
+            user["access_token"],
+            params={"select": "id,user_id", "id": f"eq.{complaint_id}"},
+        ),
+        rest_request(
+            "GET",
+            "complaint_evidence",
+            user["access_token"],
+            params={"select": "*", "complaint_id": f"eq.{complaint_id}", "order": "created_at.asc"},
+        ),
     )
     complaint_rows = complaint.json() if complaint.status_code == 200 else []
     if not complaint_rows:
         raise HTTPException(status_code=404, detail="Complaint not found")
     if role == "citizen" and complaint_rows[0].get("user_id") != user["id"]:
         raise HTTPException(status_code=403, detail="You can only access your own evidence")
-
-    response = await rest_request(
-        "GET",
-        "complaint_evidence",
-        user["access_token"],
-        params={"select": "*", "complaint_id": f"eq.{complaint_id}", "order": "created_at.asc"},
-    )
     if response.status_code != 200:
         raise HTTPException(status_code=502, detail="Could not retrieve evidence")
     return {"evidence": response.json()}

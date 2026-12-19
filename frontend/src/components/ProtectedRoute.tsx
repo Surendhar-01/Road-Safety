@@ -74,6 +74,17 @@ export function ProtectedRoute({ role }: { role: 'citizen' | 'authority' | 'admi
   }
   if (!profile) return <Loading label="Loading profile..." />
 
+  if (role === 'citizen' && profile.account_status === 'suspended') {
+    return (
+      <main className="grid min-h-svh place-items-center bg-slate-50 p-5">
+        <div className="w-full max-w-lg rounded-2xl border border-rose-200 bg-white p-6 shadow-sm">
+          <ErrorState message="Your account is suspended. You cannot access citizen services. Contact RoadSage support for help." />
+          <button onClick={() => window.location.assign('/login')} className="mt-4 min-h-12 w-full rounded-xl border border-slate-300 font-semibold text-slate-700">Back to login</button>
+        </div>
+      </main>
+    )
+  }
+
   if (!roleAllowed || !authorityApproved) {
     if (role === 'authority' && !authorityApproved && profile.role === 'authority') {
       return (

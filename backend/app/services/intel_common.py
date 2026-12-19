@@ -70,7 +70,7 @@ def validate_filters(
 ) -> dict[str, Any]:
     start = parse_date_bound(start_date)
     end = parse_date_bound(end_date, end_of_day=True)
-    if start and end and start > end:
+    if start and end and start >= end:
         raise FilterValidationError("start_date must be before or equal to end_date")
 
     cleaned_location = (location or "").strip()[:120] or None

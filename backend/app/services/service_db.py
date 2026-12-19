@@ -6,12 +6,22 @@ has verified the caller's JWT and role. Secrets are never returned or logged.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from datetime import datetime, timezone
 from typing import Any
 
 import httpx
 
 from app.core.config import get_settings
+from app.core.http import pooled_http_client
+
+logger = logging.getLogger(__name__)
+
+# GET/HEAD are safe to retry. Writes are only retried by the caller when the
+# workflow explicitly supports idempotent recovery.
+_RETRYABLE_METHODS = {"GET", "HEAD"}
+_GET_ATTEMPTS = 3
 
 
 class ServiceDBError(RuntimeError):
@@ -54,17 +64,31 @@ async def service_request(
         headers = service_headers(extra_headers)
     except ServiceDBError:
         raise
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        try:
-            return await client.request(
-                method,
-                f"{base}/rest/v1/{table}",
-                params=params,
-                json=json_body,
-                headers=headers,
-            )
-        except httpx.HTTPError:
-            raise ServiceDBError("Could not reach the database service") from None
+    attempts = _GET_ATTEMPTS if method.upper() in _RETRYABLE_METHODS else 1
+    async with pooled_http_client(timeout) as client:
+        for attempt in range(1, attempts + 1):
+            try:
+                return await client.request(
+                    method,
+                    f"{base}/rest/v1/{table}",
+                    params=params,
+                    json=json_body,
+                    headers=headers,
+                    timeout=timeout,
+                )
+            except httpx.TransportError as exc:
+                if attempt >= attempts:
+                    raise ServiceDBError("Could not reach the database service") from None
+                logger.warning(
+                    "Transient database transport error on %s %s (%s); retrying %s/%s",
+                    method,
+                    table,
+                    type(exc).__name__,
+                    attempt,
+                    attempts,
+                )
+                await asyncio.sleep(0.25 * attempt)
+    raise ServiceDBError("Could not reach the database service")
 
 
 async def get_rows(table: str, params: dict[str, Any]) -> list[dict[str, Any]]:

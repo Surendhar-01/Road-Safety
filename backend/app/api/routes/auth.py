@@ -4,6 +4,7 @@ import httpx
 
 from app.api.security import get_authenticated_user, get_authority_user
 from app.core.config import get_settings
+from app.core.http import pooled_http_client
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
 
@@ -15,7 +16,7 @@ class ProfileUpdate(BaseModel):
 
 async def get_profile_for_user(user: dict) -> dict:
     settings = get_settings()
-    async with httpx.AsyncClient(timeout=15) as client:
+    async with pooled_http_client(15.0) as client:
         response = await client.get(
             f"{settings.supabase_url.rstrip('/')}/rest/v1/profiles",
             params={"id": f"eq.{user['id']}", "select": "*"},
@@ -23,6 +24,7 @@ async def get_profile_for_user(user: dict) -> dict:
                 "apikey": settings.supabase_anon_key,
                 "Authorization": f"Bearer {user['access_token']}",
             },
+            timeout=15.0,
         )
     if response.status_code != 200:
         raise HTTPException(
@@ -40,7 +42,17 @@ async def get_profile_for_user(user: dict) -> dict:
 
 @router.get("/me")
 async def get_me(user: dict = Depends(get_authenticated_user)):
-    return {"user": {"id": user["id"], "email": user["email"]}, "profile": await get_profile_for_user(user)}
+    profile = await get_profile_for_user(user)
+    if profile.get("role") == "citizen":
+        from app.services.service_db import patch_rows
+        from app.services.service_db import ServiceDBError
+        try:
+            await patch_rows("profiles", {"id": f"eq.{user['id']}"}, {"last_login_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()}, return_rows=False)
+        except ServiceDBError:
+            # Login remains available if optional activity metadata cannot be recorded.
+            pass
+        return {"user": {"id": user["id"], "email": user["email"]}, "profile": profile}
+    return {"user": {"id": user["id"], "email": user["email"]}, "profile": profile}
 
 
 @router.patch("/profile")
@@ -56,7 +68,7 @@ async def update_profile(
     if not payload:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No permitted fields supplied")
 
-    async with httpx.AsyncClient(timeout=15) as client:
+    async with pooled_http_client(15.0) as client:
         response = await client.patch(
             f"{settings.supabase_url.rstrip('/')}/rest/v1/profiles",
             params={"id": f"eq.{user['id']}"},
@@ -66,6 +78,7 @@ async def update_profile(
                 "Authorization": f"Bearer {user['access_token']}",
                 "Prefer": "return=representation",
             },
+            timeout=15.0,
         )
     if response.status_code not in (200, 204):
         raise HTTPException(
